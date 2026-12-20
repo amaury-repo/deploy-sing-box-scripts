@@ -7,6 +7,10 @@ summary: 单文件脚本 deploy-sing-box-debian13.sh 在 Debian 13 (trixie) IPv4
 
 本项目提供一个可直接执行的 bash 脚本 [`deploy-sing-box-debian13.sh`](./deploy-sing-box-debian13.sh)，用于在 LisaHost 的 Debian 13 云主机上从零搭好一套 sing-box 服务端，并在同一次运行里完成部署后巡检。脚本覆盖环境校验、1G Swap、以非 root 用户运行 sing-box（能力集沿用官方 systemd 单元声明）、VLESS 与 Hysteria2 双协议入站、自签证书、nftables 端口跳跃，以及对配置、服务状态、端口监听、跳跃规则、网络参数、Swap、证书和防火墙的逐项检查。项目只针对 Debian 13（trixie）与 IPv4，不是通用一键安装，也不负责自动回滚。
 
+## LisaHost
+
+如需了解或购买 LisaHost 服务，可使用此推广链接：<https://lisahost.com/aff.php?aff=17652>。优惠码: TS-CBP205DQJE
+
 ## 快速开始
 
 在目标 VPS 上下载脚本并以 root 身份执行（若普通用户有 sudo 权限，可用 `sudo -i` 切换到 root）：
@@ -68,6 +72,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/sing-box-lisahos
 
 脚本在 VPS 本地生成密钥和密码。生成的 `/root/mihomo-proxies.yaml` 含客户端连接凭据，不要提交到公开仓库或发送到不可信渠道。公开仓库只应包含脚本和文档，不应包含真实密码、私钥、令牌或个人服务器敏感信息。
 
-## LisaHost
+## 安全组设置
 
-如需了解或购买 LisaHost 服务，可使用此推广链接：<https://lisahost.com/aff.php?aff=17652>。优惠码: TS-CBP205DQJE
+默认开放所有端口与协议, 建议修改安全组设置并应用到实例, 参考下表只开放必要端口
+
+| 规则方向 | 协议类型 | 端口范围 | 授权地址 | 备注 |
+| --- | --- | --- | --- | --- |
+| 入方向 | UDP | 50000-51000 | 0.0.0.0/0 | hy2-hop |
+| 入方向 | UDP | 443 | 0.0.0.0/0 | hy2 |
+| 入方向 | TCP | 443 | 0.0.0.0/0 | vless |
+| 入方向 | TCP | 修改为实际的端口 | 0.0.0.0/0 | ssh |
+| 出方向 | ALL | 1-65535 | 0.0.0.0/0 | ALLOW ALL OUT |
+| 入方向 | ICMP | 1-65535 | 0.0.0.0/0 | ICMP |
+
