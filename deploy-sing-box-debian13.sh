@@ -666,8 +666,8 @@ CERT_FP="$(
 
 cat > "$CLIENT_FILE" <<EOF
 proxies:
-  - {name: '🇸🇬 vless', type: vless, server: ${PUBLIC_IP}, port: ${VLESS_PORT}, uuid: ${UUID}, network: tcp, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${VLESS_SNI}, client-fingerprint: chrome, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}}
   - {name: '🇸🇬 hysteria2', type: hysteria2, server: ${PUBLIC_IP}, port: ${HY2_PORT}, ports: ${HOP_START}-${HOP_END}, hop-interval: ${HOP_INTERVAL}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
+  - {name: '🇸🇬 vless', type: vless, server: ${PUBLIC_IP}, port: ${VLESS_PORT}, uuid: ${UUID}, network: tcp, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${VLESS_SNI}, client-fingerprint: chrome, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}}
 EOF
 
 chmod 0600 "$CLIENT_FILE"
