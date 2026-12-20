@@ -15,8 +15,8 @@ HY2_UP_MBPS=240
 HY2_DOWN_MBPS=240
 
 # Mihomo 客户端默认带宽（Mbps）
-CLIENT_UP_MBPS=100
-CLIENT_DOWN_MBPS=100
+CLIENT_UP_MBPS=40
+CLIENT_DOWN_MBPS=80
 
 VLESS_SNI="www.apple.com"
 HY2_SNI="addons.mozilla.org"
