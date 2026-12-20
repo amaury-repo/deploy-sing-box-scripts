@@ -12,7 +12,7 @@ summary: 单文件脚本 deploy-sing-box-debian13.sh 在 Debian 13 (trixie) IPv4
 在目标 VPS 上下载脚本并以 root 身份执行（若普通用户有 sudo 权限，可用 `sudo -i` 切换到 root）：
 
 ```bash
-curl -fL --proto '=https' --tlsv1.2 -o deploy-sing-box-debian13.sh https://raw.githubusercontent.com/amaury-repo/sing-box-lisahost-scripts/main/deploy-sing-box-debian13.sh && chmod 700 deploy-sing-box-debian13.sh && bash ./deploy-sing-box-debian13.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/sing-box-lisahost-scripts/main/deploy-sing-box-debian13.sh)
 ```
 
 该命令会立即执行下载后的脚本。运行前请先在 GitHub 阅读脚本，确认代码与 VPS 状态符合预期；不要对未经审阅的远程脚本直接执行 `curl | bash`。
