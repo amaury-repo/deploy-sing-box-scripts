@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ============================================================
-# sing-box: VLESS Reality + Hysteria2 + Hysteria2 Port Hopping
+# sing-box: VLESS Reality + Hysteria2 Port Hopping
 # 部署 + 部署后巡检（一次运行完成），Debian 13 (trixie) / IPv4 only
 # ============================================================
 
