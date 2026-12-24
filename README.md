@@ -60,7 +60,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/sing-box-lisahos
 
 ## 部署后巡检
 
-部署步骤结束后脚本会直接进入巡检阶段，逐项检查系统与软件源（Debian 13、deb822 源指向 trixie）、`/etc/sing-box/config.json` 及若干预期值、`sing-box` 和 `sing-box-hop` 服务状态、TCP/UDP 443 监听、nftables 跳跃表与规则、BBR/FQ 和缓冲区参数、Swap 容量、Hysteria2 证书有效期和证书/私钥匹配，以及 nftables 防火墙状态，并在结尾输出通过、警告、失败计数。
+部署步骤结束后脚本会直接进入巡检阶段，逐项检查系统与软件源（Debian 13；apt 源检查与部署阶段同一套逻辑，扫描 `/etc/apt/sources.list` 及 `/etc/apt/sources.list.d/` 下的 `*.list`/`*.sources`，包含 trixie 即通过，仍指向 bookworm 或混入 Ubuntu 条目即失败）、`/etc/sing-box/config.json` 及若干预期值、`sing-box` 和 `sing-box-hop` 服务状态、TCP/UDP 443 监听、nftables 跳跃表与规则、BBR/FQ 和缓冲区参数、Swap 容量、Hysteria2 证书有效期和证书/私钥匹配，以及 nftables 防火墙状态，并在结尾输出通过、警告、失败计数。
 
 存在失败项时脚本以非零状态退出；无失败项时以零状态退出（可能伴随警告）。
 
