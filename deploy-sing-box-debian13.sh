@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# 统一 Python 输出与解码为 UTF-8，避免最小化系统默认 locale 下打印中文报错
+export PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+
 # ============================================================
 # sing-box: VLESS Reality + Hysteria2 Port Hopping
 # 部署 + 部署后巡检（一次运行完成），Debian 13 (trixie) / IPv4 only
@@ -167,10 +170,12 @@ done
 
 sleep 2
 
-PYTHONIOENCODING=utf-8 python3 - <<'PY'
+python3 - "$VLESS_PORT" "$HY2_PORT" "$HOP_START" "$HOP_END" <<'PY'
 import subprocess
 import re
 import sys
+
+VLESS_PORT, HY2_PORT, HOP_START, HOP_END = map(int, sys.argv[1:5])
 
 out = subprocess.check_output(
     ["ss", "-H", "-lntu"], text=True
@@ -194,11 +199,11 @@ for line in out.splitlines():
 
     port = int(match.group(1))
 
-    if proto == "tcp" and port == 443:
+    if proto == "tcp" and port == VLESS_PORT:
         conflicts.append(line)
 
     if proto == "udp" and (
-        port == 443 or 50000 <= port <= 51000
+        port == HY2_PORT or HOP_START <= port <= HOP_END
     ):
         conflicts.append(line)
 
@@ -207,9 +212,9 @@ if conflicts:
     print("\n".join(conflicts))
     sys.exit(1)
 
-print("TCP 443 检查通过")
-print("UDP 443 检查通过")
-print("UDP 50000-51000 检查通过")
+print(f"TCP {VLESS_PORT} 检查通过")
+print(f"UDP {HY2_PORT} 检查通过")
+print(f"UDP {HOP_START}-{HOP_END} 检查通过")
 PY
 
 # ============================================================
@@ -229,7 +234,7 @@ if [[ -z "$PUBLIC_IP" ]]; then
     read -rp "请输入 VPS 公网 IPv4：" PUBLIC_IP
 fi
 
-PYTHONIOENCODING=utf-8 python3 - "$PUBLIC_IP" <<'PY'
+python3 - "$PUBLIC_IP" <<'PY'
 import ipaddress
 import sys
 
@@ -246,7 +251,7 @@ echo "公网 IPv4：$PUBLIC_IP"
 # 出口网卡必须能和公网 IPv4 对上，确认不了就停止，避免写错 NAT 规则
 IFACE="$(
     ip -4 route get 1.1.1.1 2>/dev/null |
-    awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+    awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
 )"
 
 [[ -n "$IFACE" ]] || die "无法识别 IPv4 出口网卡"
@@ -260,7 +265,7 @@ IFACE_ADDRS="$(
 
 [[ -n "$IFACE_ADDRS" ]] || die "网卡 $IFACE 上没有 IPv4 地址，停止部署"
 
-echo "出口网卡：$IFACE（$(tr '\n' ' ' <<< "$IFACE_ADDRS")）"
+echo "出口网卡：${IFACE}（$(tr '\n' ' ' <<< "$IFACE_ADDRS")）"
 
 if grep -qx "$PUBLIC_IP" <<< "$IFACE_ADDRS"; then
     echo "网卡 $IFACE 直接持有公网 IPv4 $PUBLIC_IP"
@@ -295,9 +300,14 @@ log "安装 sing-box 官方稳定版"
 install -d -m 0755 /etc/apt/keyrings
 
 if [[ ! -s /etc/apt/keyrings/sagernet.asc ]]; then
-    curl -fsSL \
+    KEY_TMP="$(mktemp /etc/apt/keyrings/sagernet.asc.XXXXXX)"
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 \
         https://sing-box.app/gpg.key \
-        -o /etc/apt/keyrings/sagernet.asc
+        -o "$KEY_TMP"; then
+        rm -f "$KEY_TMP"
+        die "下载 sing-box 软件源签名密钥失败"
+    fi
+    mv -f "$KEY_TMP" /etc/apt/keyrings/sagernet.asc
 fi
 
 chmod 0644 /etc/apt/keyrings/sagernet.asc
@@ -319,7 +329,7 @@ apt-get install -y sing-box
 command -v sing-box >/dev/null ||
     die "sing-box 安装失败"
 
-sing-box version | head -n 1
+sing-box version | head -n 1 || true
 
 # 官方单元自带的安全项（NoNewPrivileges / ProtectSystem / PrivateTmp 等）保持原样，
 # 这里只做两件事：改成官方 sing-box 用户，以及补上 443 绑定所需的能力
@@ -474,6 +484,8 @@ SWAP_TOTAL_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
 if (( SWAP_TOTAL_KB > 0 )); then
     if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
         echo "/swapfile 已启用，沿用现有 Swap"
+        grep -Fqx '/swapfile none swap sw 0 0' /etc/fstab ||
+            echo '/swapfile none swap sw 0 0' >> /etc/fstab
     else
         warn "已存在其他 Swap（${SWAP_TOTAL_KB} kB），按约定不擅自新增，跳过创建"
     fi
@@ -579,7 +591,7 @@ fi
 if [[ "$CURRENT_QDISC" == "fq" && "$IFACE_QDISC" == "fq" ]]; then
     log "FQ 已成功启用：网卡 $IFACE 队列为 fq"
 else
-    warn "FQ 未完全生效：default_qdisc=$CURRENT_QDISC，网卡队列=${IFACE_QDISC:-未知}"
+    warn "FQ 未完全生效：default_qdisc=${CURRENT_QDISC}，网卡队列=${IFACE_QDISC:-未知}"
 fi
 
 
@@ -615,7 +627,7 @@ if nft list table inet singbox_hy2hop >/dev/null 2>&1; then
     nft delete table inet singbox_hy2hop
 fi
 
-nft -f ${CONFIG_DIR}/hy2-hop.nft
+nft -f "${CONFIG_DIR}/hy2-hop.nft"
 EOF
 
 cat > /usr/local/sbin/sing-box-hop-down <<'EOF'
@@ -637,6 +649,7 @@ Description=sing-box Hysteria2 UDP Port Hopping NAT
 Wants=network-online.target
 After=network-online.target nftables.service sing-box.service
 Requires=sing-box.service
+PartOf=sing-box.service
 
 [Service]
 Type=oneshot
@@ -663,6 +676,8 @@ CERT_FP="$(
     -inform pem -in "${CERT_DIR}/server.crt" |
     cut -d= -f2
 )"
+
+install -m 0600 /dev/null "$CLIENT_FILE"
 
 cat > "$CLIENT_FILE" <<EOF
 proxies:
@@ -762,7 +777,7 @@ if grep -qi 'cap_' <<< "$EFFECTIVE_CAPS"; then
     done
 
     grep -qi 'cap_net_bind_service' <<< "$EFFECTIVE_CAPS" ||
-        die "生效能力集缺少 CAP_NET_BIND_SERVICE，无法绑定 443（当前：${EFFECTIVE_CAPS}）"
+        die "生效能力集缺少 CAP_NET_BIND_SERVICE，无法绑定 ${VLESS_PORT}/${HY2_PORT}（当前：${EFFECTIVE_CAPS}）"
 
     if [[ -n "$CAP_MISSING" ]]; then
         warn "生效能力集与官方单元默认值不一致，缺少：${CAP_MISSING# }（当前：${EFFECTIVE_CAPS}）"
@@ -770,7 +785,7 @@ if grep -qi 'cap_' <<< "$EFFECTIVE_CAPS"; then
         echo "生效能力集与官方单元默认值一致"
     fi
 else
-    warn "systemd 返回的能力集为位掩码或空值（${EFFECTIVE_CAPS:-空}），改由启动后的 443 监听结果确认"
+    warn "systemd 返回的能力集为位掩码或空值（${EFFECTIVE_CAPS:-空}），改由启动后的 ${VLESS_PORT}/${HY2_PORT} 监听结果确认"
 fi
 
 
@@ -791,14 +806,14 @@ fi
 sleep 2
 
 # 降权后 IPv4/IPv6 的 443 绑定全靠 CAP_NET_BIND_SERVICE，绑不上就明确报出来
-if ! ss -lntH 'sport = :443' | grep -q .; then
+if ! ss -lntH "sport = :${VLESS_PORT}" | grep -q .; then
     journalctl -u sing-box -n 80 --no-pager
-    die "sing-box 未监听 TCP 443：请依次查看 systemctl status sing-box、journalctl -u sing-box、ss -lntup，确认端口与启动报错"
+    die "sing-box 未监听 TCP ${VLESS_PORT}：请依次查看 systemctl status sing-box、journalctl -u sing-box、ss -lntup，确认端口与启动报错"
 fi
 
-if ! ss -lnuH 'sport = :443' | grep -q .; then
+if ! ss -lnuH "sport = :${HY2_PORT}" | grep -q .; then
     journalctl -u sing-box -n 80 --no-pager
-    die "sing-box 未监听 UDP 443（Hysteria2）：请依次查看 systemctl status sing-box、journalctl -u sing-box、ss -lntup，确认端口与启动报错"
+    die "sing-box 未监听 UDP ${HY2_PORT}（Hysteria2）：请依次查看 systemctl status sing-box、journalctl -u sing-box、ss -lntup，确认端口与启动报错"
 fi
 
 log "启用 UDP 端口跳跃"
@@ -821,7 +836,7 @@ nft list table inet singbox_hy2hop >/dev/null 2>&1 ||
 log "最终检查"
 
 echo "---- 监听端口 ----"
-ss -lntup | grep -E ':(443)([[:space:]]|$)' || true
+ss -lntup | grep -E ":(${VLESS_PORT}|${HY2_PORT})([[:space:]]|$)" || true
 
 echo
 echo "---- NAT 规则 ----"
@@ -853,8 +868,8 @@ journalctl -u sing-box -n 20 --no-pager || true
 
 echo
 echo "---- 防火墙放行清单（脚本不改动任何现有规则） ----"
-echo "TCP 443"
-echo "UDP 443"
+echo "TCP ${VLESS_PORT}"
+echo "UDP ${HY2_PORT}"
 echo "UDP ${HOP_START}-${HOP_END}"
 
 if nft list table inet filter >/dev/null 2>&1; then
@@ -865,7 +880,7 @@ if nft list table inet filter >/dev/null 2>&1; then
     )"
 
     if [[ "$INPUT_POLICY" == "drop" ]]; then
-        warn "检测到 inet filter input 默认 drop，请手工放行 TCP 443、UDP 443、UDP ${HOP_START}-${HOP_END}"
+        warn "检测到 inet filter input 默认 drop，请手工放行 TCP ${VLESS_PORT}、UDP ${HY2_PORT}、UDP ${HOP_START}-${HOP_END}"
     fi
 else
     echo "未启用 nft inet filter 防火墙，端口默认放行"
@@ -936,12 +951,33 @@ else
     fail "无法读取 /etc/os-release"
 fi
 
-DEBIAN_SOURCES="/etc/apt/sources.list.d/debian.sources"
+SOURCES_FILES=()
 
-if [[ -f "$DEBIAN_SOURCES" ]] && grep -qE '^Suites:.*trixie' "$DEBIAN_SOURCES"; then
-    ok "deb822 软件源包含 trixie"
+if [[ -f /etc/apt/sources.list ]]; then
+    SOURCES_FILES+=("/etc/apt/sources.list")
+fi
+
+while IFS= read -r file; do
+    SOURCES_FILES+=("$file")
+done < <(
+    find /etc/apt/sources.list.d -maxdepth 1 -type f \
+        \( -name '*.list' -o -name '*.sources' \) 2>/dev/null | sort
+)
+
+if (( ${#SOURCES_FILES[@]} > 0 )); then
+    SOURCES_TEXT="$(cat "${SOURCES_FILES[@]}" 2>/dev/null)"
+
+    if grep -qiE 'ubuntu\.com|jammy|noble' <<< "$SOURCES_TEXT"; then
+        fail "apt 源混有 Ubuntu 条目"
+    elif grep -qiE 'bookworm' <<< "$SOURCES_TEXT"; then
+        fail "apt 源仍指向 bookworm"
+    elif grep -qiE 'trixie' <<< "$SOURCES_TEXT"; then
+        ok "apt 源包含 trixie（已检查 ${#SOURCES_FILES[@]} 个文件）"
+    else
+        fail "apt 源未指向 trixie"
+    fi
 else
-    fail "缺少 trixie 的 deb822 软件源：$DEBIAN_SOURCES"
+    fail "未找到任何 apt 源配置文件"
 fi
 
 echo
@@ -965,17 +1001,20 @@ if [[ -f "$CONFIG" ]]; then
         ok "未配置 ignore_client_bandwidth"
     fi
 
-    grep -q '"up_mbps": 240' "$CONFIG" \
-        && ok "服务端上传带宽 240 Mbps" \
-        || fail "服务端上传带宽不是预期的 240 Mbps"
+    grep -q "\"up_mbps\": ${HY2_UP_MBPS}" "$CONFIG" \
+        && ok "服务端上传带宽 ${HY2_UP_MBPS} Mbps" \
+        || fail "服务端上传带宽不是预期的 ${HY2_UP_MBPS} Mbps"
 
-    grep -q '"down_mbps": 240' "$CONFIG" \
-        && ok "服务端下载带宽 240 Mbps" \
-        || fail "服务端下载带宽不是预期的 240 Mbps"
+    grep -q "\"down_mbps\": ${HY2_DOWN_MBPS}" "$CONFIG" \
+        && ok "服务端下载带宽 ${HY2_DOWN_MBPS} Mbps" \
+        || fail "服务端下载带宽不是预期的 ${HY2_DOWN_MBPS} Mbps"
 
-    grep -q '"listen_port": 443' "$CONFIG" \
-        && ok "配置包含 443 监听端口" \
-        || fail "未找到预期的 443 监听端口"
+    if grep -q "\"listen_port\": ${VLESS_PORT}" "$CONFIG" &&
+        grep -q "\"listen_port\": ${HY2_PORT}" "$CONFIG"; then
+        ok "配置包含 ${VLESS_PORT}/${HY2_PORT} 监听端口"
+    else
+        fail "未找到预期的 ${VLESS_PORT}/${HY2_PORT} 监听端口"
+    fi
 
     grep -q '"type": "vless"' "$CONFIG" \
         && ok "VLESS 入站存在" \
@@ -1011,18 +1050,18 @@ echo
 # 3. 端口监听
 echo "========== 3. 端口监听 =========="
 
-ss -lntH 'sport = :443' | grep -q . \
-    && ok "TCP 443 正在监听" \
-    || fail "TCP 443 未监听"
+ss -lntH "sport = :${VLESS_PORT}" | grep -q . \
+    && ok "TCP ${VLESS_PORT} 正在监听" \
+    || fail "TCP ${VLESS_PORT} 未监听"
 
-ss -lnuH 'sport = :443' | grep -q . \
-    && ok "UDP 443 正在监听" \
-    || fail "UDP 443 未监听"
+ss -lnuH "sport = :${HY2_PORT}" | grep -q . \
+    && ok "UDP ${HY2_PORT} 正在监听" \
+    || fail "UDP ${HY2_PORT} 未监听"
 
-echo "-- TCP 443 --"
-ss -lntp 'sport = :443'
-echo "-- UDP 443 --"
-ss -lnup 'sport = :443'
+echo "-- TCP ${VLESS_PORT} --"
+ss -lntp "sport = :${VLESS_PORT}"
+echo "-- UDP ${HY2_PORT} --"
+ss -lnup "sport = :${HY2_PORT}"
 echo
 
 # 4. Hysteria2 端口跳跃
@@ -1032,8 +1071,8 @@ if nft list table inet singbox_hy2hop >/dev/null 2>&1; then
     ok "nftables 跳跃表存在"
 
     if nft list table inet singbox_hy2hop |
-        grep -Eq 'udp dport 50000-51000 redirect to :443'; then
-        ok "UDP 50000-51000 转发到 UDP 443"
+        grep -Eq "udp dport ${HOP_START}-${HOP_END} redirect to :${HY2_PORT}"; then
+        ok "UDP ${HOP_START}-${HOP_END} 转发到 UDP ${HY2_PORT}"
     else
         fail "端口跳跃规则不符合预期"
     fi
@@ -1132,7 +1171,7 @@ if [[ -n "$KEY" && -f "$KEY" ]]; then
     PERM=$(stat -c '%a' "$KEY")
     [[ "$PERM" == "600" ]] \
         && ok "私钥权限为 600" \
-        || warn "私钥权限为 $PERM，建议检查"
+        || warn "私钥权限为 ${PERM}，建议检查"
 else
     fail "证书私钥不存在"
 fi
@@ -1152,7 +1191,7 @@ elif nft list table inet filter >/dev/null 2>&1; then
     )"
 
     if [[ "$INPUT_POLICY" == "drop" ]]; then
-        warn "nftables inet filter input 策略为 drop，请确认 UDP 443 与 UDP 50000-51000 已放行"
+        warn "nftables inet filter input 策略为 drop，请确认 UDP ${HY2_PORT} 与 UDP ${HOP_START}-${HOP_END} 已放行"
     else
         ok "nftables 未启用默认拒绝策略（input policy：${INPUT_POLICY:-未知}）"
     fi
