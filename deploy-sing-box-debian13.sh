@@ -229,7 +229,7 @@ if [[ -z "$PUBLIC_IP" ]]; then
     read -rp "请输入 VPS 公网 IPv4：" PUBLIC_IP
 fi
 
-python3 - "$PUBLIC_IP" <<'PY'
+PYTHONIOENCODING=utf-8 python3 - "$PUBLIC_IP" <<'PY'
 import ipaddress
 import sys
 
