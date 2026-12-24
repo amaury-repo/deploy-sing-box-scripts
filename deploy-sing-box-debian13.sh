@@ -167,7 +167,7 @@ done
 
 sleep 2
 
-python3 - <<'PY'
+PYTHONIOENCODING=utf-8 python3 - <<'PY'
 import subprocess
 import re
 import sys
