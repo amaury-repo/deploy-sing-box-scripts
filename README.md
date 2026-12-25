@@ -16,7 +16,7 @@ summary: 单文件脚本 deploy-sing-box-debian13-ipv4-lisahost-sg.sh 在 Debian
 在目标 VPS 上下载脚本并以 root 身份执行（若普通用户有 sudo 权限，可用 `sudo -i` 切换到 root）：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/sing-box-lisahost-scripts/main/deploy-sing-box-debian13-ipv4-lisahost-sg.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13-ipv4-lisahost-sg.sh)
 ```
 
 该命令会立即执行下载后的脚本。运行前请先在 GitHub 阅读脚本，确认代码与 VPS 状态符合预期；不要对未经审阅的远程脚本直接执行 `curl | bash`。
@@ -27,7 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/sing-box-lisahos
 
 脚本要求 Debian 13（trixie）、root 权限、IPv4，并要求 TCP/UDP 443 及 UDP 50000–51000 端口可用。系统判断只认 `ID=debian` 且版本为 13 或代号 trixie，其他发行版与旧版本直接报错停止。还需要能访问软件源和脚本依赖的外部服务。LisaHost 的套餐、镜像或网络配置可能不同；请先核对 VPS 实际条件。本仓库不承诺其他供应商或未验证 VPS 配置兼容。
 
-部署前会检查：系统是否为 Debian 13、是否为 amd64 或 arm64 架构、systemd 是否在运行；内存是否不少于 512MB、根分区可用空间是否不少于 1024MB；apt 源是否指向 trixie（Debian 13 使用 deb822 格式的 `/etc/apt/sources.list.d/debian.sources`，脚本只校验、不改写现有源，发现 bookworm 指向或混入 Ubuntu 条目即停止）；本机 TCP 443、UDP 443 与 UDP 50000–51000 是否被其他进程占用；出口网卡能否与公网 IPv4 对上（网卡直接持有该地址，或为唯一默认 IPv4 出口，无法确认时停止）。依赖安装完成后，脚本再校验 `curl`、`nft`、`ip`、`tc`、`ss`、`python3`、`sysctl`、`openssl` 是否可用，缺失即停止。
+部署前会检查：系统是否为 Debian 13、是否为 amd64 或 arm64 架构、systemd 是否在运行；内存是否不少于 512MB、根分区可用空间是否不少于 1024MB；apt 源是否指向 trixie（Debian 13 使用 deb822 格式的 `/etc/apt/sources.list.d/debian.sources`，脚本只校验、不改写现有源，发现 bookworm 指向或混入 Ubuntu 条目即停止）；本机 TCP 443、UDP 443 与 UDP 50000–51000 是否被其他进程占用；出口网卡能否与公网 IPv4 对上（网卡直接持有该地址，或为唯一默认 IPv4 出口，无法确认时停止）。依赖安装完成后，脚本再校验 `curl`、`nft`、`ip`、`tc`、`ss`、`sysctl`、`openssl` 是否可用，缺失即停止。
 
 ## 脚本的实际操作
 

@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# 统一 Python 输出与解码为 UTF-8，避免最小化系统默认 locale 下打印中文报错
-export PYTHONIOENCODING=utf-8 PYTHONUTF8=1
-
 # 风格约定: 中文文案照常写, 标点统一用英文半角; bash 变量引用一律写成 ${VAR}
 
 # ============================================================
@@ -139,11 +136,10 @@ apt-get install -y \
     openssl \
     nftables \
     iproute2 \
-    python3 \
     procps
 
 # Debian 13 最小化镜像默认没有 nftables / iproute2，装完再统一校验
-for cmd in curl nft ip tc ss python3 sysctl openssl; do
+for cmd in curl nft ip tc ss sysctl openssl; do
     command -v "${cmd}" >/dev/null ||
         die "依赖安装后仍缺少命令: ${cmd}"
 done
@@ -172,52 +168,52 @@ done
 
 sleep 2
 
-python3 - "${VLESS_PORT}" "${HY2_PORT}" "${HOP_START}" "${HOP_END}" <<'PY'
-import subprocess
-import re
-import sys
+# 用 ss 查看监听端口: TCP 443 与 UDP 443 或 50000-51000 被其他进程占用时停止
+if ! PORT_CHECK_OUT="$(
+    ss -H -lntu |
+    awk \
+        -v vless="${VLESS_PORT}" \
+        -v hy2="${HY2_PORT}" \
+        -v hop_start="${HOP_START}" \
+        -v hop_end="${HOP_END}" '
+        BEGIN {
+            vless += 0
+            hy2 += 0
+            hop_start += 0
+            hop_end += 0
+        }
+        NF < 5 { next }
+        {
+            proto = $1
+            local_addr = $5
+            if (local_addr !~ /:[0-9]+$/) { next }
+            port = local_addr
+            sub(/^.*:/, "", port)
+            port += 0
+            if (proto == "tcp" && port == vless) {
+                conflicts[++count] = $0
+            } else if (proto == "udp" && (port == hy2 || (port >= hop_start && port <= hop_end))) {
+                conflicts[++count] = $0
+            }
+        }
+        END {
+            if (count > 0) {
+                print "发现端口占用:"
+                for (i = 1; i <= count; i++) {
+                    print conflicts[i]
+                }
+                exit 1
+            }
+            print "TCP " vless " 检查通过"
+            print "UDP " hy2 " 检查通过"
+            print "UDP " hop_start "-" hop_end " 检查通过"
+        }'
+)"; then
+    printf '%s\n' "${PORT_CHECK_OUT}"
+    exit 1
+fi
 
-VLESS_PORT, HY2_PORT, HOP_START, HOP_END = map(int, sys.argv[1:5])
-
-out = subprocess.check_output(
-    ["ss", "-H", "-lntu"], text=True
-)
-
-conflicts = []
-
-for line in out.splitlines():
-    fields = line.split()
-
-    if len(fields) < 5:
-        continue
-
-    proto = fields[0]
-    local = fields[4]
-
-    match = re.search(r":(\d+)$", local)
-
-    if not match:
-        continue
-
-    port = int(match.group(1))
-
-    if proto == "tcp" and port == VLESS_PORT:
-        conflicts.append(line)
-
-    if proto == "udp" and (
-        port == HY2_PORT or HOP_START <= port <= HOP_END
-    ):
-        conflicts.append(line)
-
-if conflicts:
-    print("发现端口占用:")
-    print("\n".join(conflicts))
-    sys.exit(1)
-
-print(f"TCP {VLESS_PORT} 检查通过")
-print(f"UDP {HY2_PORT} 检查通过")
-print(f"UDP {HOP_START}-{HOP_END} 检查通过")
-PY
+printf '%s\n' "${PORT_CHECK_OUT}"
 
 # ============================================================
 # 4. 获取公网 IPv4 并确认出口网卡
@@ -236,17 +232,48 @@ if [[ -z "${PUBLIC_IP}" ]]; then
     read -rp "请输入 VPS 公网 IPv4:" PUBLIC_IP
 fi
 
-python3 - "${PUBLIC_IP}" <<'PY'
-import ipaddress
-import sys
+# 校验是否为公网 IPv4: 与原 ipaddress 校验等价, 要求 IPv4 且为公网地址
+# 严格四段十进制, 每段 0-255 且不接受前导零; IPv6 与非法字符串直接拒绝
+is_public_ipv4() {
+    local ip="${1}"
+    local o1 o2 o3 o4
 
-try:
-    ip = ipaddress.ip_address(sys.argv[1])
-    assert ip.version == 4 and ip.is_global
-except Exception:
-    print("公网 IPv4 无效")
-    sys.exit(1)
-PY
+    [[ "${ip}" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] ||
+        return 1
+
+    o1="${BASH_REMATCH[1]}"
+    o2="${BASH_REMATCH[2]}"
+    o3="${BASH_REMATCH[3]}"
+    o4="${BASH_REMATCH[4]}"
+
+    (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 )) || return 1
+
+    # 非公网段 (对应 ipaddress.is_global 为 False): 0/8, 10/8, 100.64/10, 127/8,
+    # 169.254/16, 172.16/12, 192.0.0.0/24 (除 .9 与 .10), 192.0.2/24, 192.168/16,
+    # 198.18/15, 198.51.100/24, 203.0.113/24, 240/4
+    if (( o1 == 0 ||
+        o1 == 10 ||
+        (o1 == 100 && o2 >= 64 && o2 <= 127) ||
+        o1 == 127 ||
+        (o1 == 169 && o2 == 254) ||
+        (o1 == 172 && o2 >= 16 && o2 <= 31) ||
+        (o1 == 192 && o2 == 0 && o3 == 0 && o4 != 9 && o4 != 10) ||
+        (o1 == 192 && o2 == 0 && o3 == 2) ||
+        (o1 == 192 && o2 == 168) ||
+        (o1 == 198 && (o2 == 18 || o2 == 19)) ||
+        (o1 == 198 && o2 == 51 && o3 == 100) ||
+        (o1 == 203 && o2 == 0 && o3 == 113) ||
+        o1 >= 240 )); then
+        return 1
+    fi
+
+    return 0
+}
+
+if ! is_public_ipv4 "${PUBLIC_IP}"; then
+    echo "公网 IPv4 无效"
+    exit 1
+fi
 
 echo "公网 IPv4: ${PUBLIC_IP}"
 
