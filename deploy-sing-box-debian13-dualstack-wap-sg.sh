@@ -13,13 +13,13 @@ set -Eeuo pipefail
 VLESS_PORT=443
 HY2_PORT=443
 
-# Hysteria2 服务端最大带宽 (Mbps), 按 wap.ac 该套餐 1Gbps 端口填写
-HY2_UP_MBPS=1000
-HY2_DOWN_MBPS=1000
+# Hysteria2 服务端最大带宽 (Mbps), 按 wap.ac 该套餐 1Gbps 端口的 80% 填写
+HY2_UP_MBPS=800
+HY2_DOWN_MBPS=800
 
-# Mihomo 客户端默认带宽 (Mbps)
-CLIENT_UP_MBPS=200
-CLIENT_DOWN_MBPS=500
+# Mihomo 客户端带宽限制 (Mbps)
+CLIENT_UP_MBPS=40
+CLIENT_DOWN_MBPS=80
 
 # 拉 gpg key 与 apt-get 时强制走 IPv4 (wap.ac 有原生 IPv6, 安装阶段走 v4 更稳)
 APT_FORCE_IPV4=true
@@ -36,7 +36,6 @@ SWAP_SIZE="1G"
 CONFIG_DIR="/etc/sing-box"
 CERT_DIR="${CONFIG_DIR}/cert"
 CLIENT_FILE="/root/mihomo-proxies.yaml"
-SHADOWROCKET_FILE="/root/shadowrocket-nodes.txt"
 
 log() {
     printf '\n========== %s ==========\n' "$*"
@@ -922,7 +921,7 @@ systemctl daemon-reload
 # 12. 生成 Mihomo 单行节点
 # ============================================================
 
-log "生成 Mihomo YAML 与 Shadowrocket 节点"
+log "生成 Mihomo YAML 节点"
 
 CERT_FP="$(
     openssl x509 -noout -fingerprint -sha256 \
@@ -949,38 +948,6 @@ EOF
 fi
 
 chmod 0600 "${CLIENT_FILE}"
-
-# Shadowrocket 节点链接: 每行一条, v4 在前 v6 在后; IPv6 入口写成 [地址] 方括号形式;
-# # 后面的节点名把空格写成 %20
-uri_name() {
-    printf '%s' "${1}" | sed 's/ /%20/g; s/#/%23/g'
-}
-
-SR_NAME_VLESS="$(uri_name "🇸🇬 vless")"
-SR_NAME_HY2="$(uri_name "🇸🇬 hysteria2")"
-SR_NAME_HOP="$(uri_name "🇸🇬 hysteria2-hop")"
-
-install -m 0600 /dev/null "${SHADOWROCKET_FILE}"
-
-cat > "${SHADOWROCKET_FILE}" <<EOF
-vless://${UUID}@${PUBLIC_IP}:${VLESS_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${VLESS_SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${SR_NAME_VLESS}
-hysteria2://${HY2_PASSWORD}@${PUBLIC_IP}:${HY2_PORT}?sni=${HY2_SNI}&insecure=1&obfs=salamander&obfs-password=${OBFS_PASSWORD}&alpn=h3#${SR_NAME_HY2}
-hysteria2://${HY2_PASSWORD}@${PUBLIC_IP}:${HY2_PORT}?mport=${HOP_START}-${HOP_END}&sni=${HY2_SNI}&insecure=1&obfs=salamander&obfs-password=${OBFS_PASSWORD}&alpn=h3#${SR_NAME_HOP}
-EOF
-
-if [[ "${HAS_IPV6}" == "true" ]]; then
-    SR_NAME_VLESS_V6="$(uri_name "🇸🇬 vless-v6")"
-    SR_NAME_HY2_V6="$(uri_name "🇸🇬 hysteria2-v6")"
-    SR_NAME_HOP_V6="$(uri_name "🇸🇬 hysteria2-hop-v6")"
-
-    cat >> "${SHADOWROCKET_FILE}" <<EOF
-vless://${UUID}@[${PUBLIC_IPV6}]:${VLESS_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${VLESS_SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${SR_NAME_VLESS_V6}
-hysteria2://${HY2_PASSWORD}@[${PUBLIC_IPV6}]:${HY2_PORT}?sni=${HY2_SNI}&insecure=1&obfs=salamander&obfs-password=${OBFS_PASSWORD}&alpn=h3#${SR_NAME_HY2_V6}
-hysteria2://${HY2_PASSWORD}@[${PUBLIC_IPV6}]:${HY2_PORT}?mport=${HOP_START}-${HOP_END}&sni=${HY2_SNI}&insecure=1&obfs=salamander&obfs-password=${OBFS_PASSWORD}&alpn=h3#${SR_NAME_HOP_V6}
-EOF
-fi
-
-chmod 0600 "${SHADOWROCKET_FILE}"
 
 # ============================================================
 # 13. 启动前校验
@@ -1206,10 +1173,6 @@ echo
 echo "---- Mihomo 配置文件 ----"
 echo "${CLIENT_FILE}"
 
-echo
-echo "---- Shadowrocket 节点链接 ----"
-cat "${SHADOWROCKET_FILE}"
-
 if [[ "${HAS_IPV6}" == "true" ]]; then
     echo
     echo "IPv6 入口: ${PUBLIC_IPV6} (节点名带 -v6 后缀)"
@@ -1223,14 +1186,13 @@ echo
 echo "=========================================="
 echo "部署完成: 服务端就绪"
 echo "客户端配置: cat ${CLIENT_FILE}"
-echo "Shadowrocket 节点: cat ${SHADOWROCKET_FILE}"
 if [[ "${HAS_IPV6}" == "true" ]]; then
     echo "公网入口: ${PUBLIC_IP} (IPv4) / ${PUBLIC_IPV6} (IPv6)"
 else
     echo "公网入口: ${PUBLIC_IP} (IPv4, 无 IPv6)"
 fi
 echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps"
-echo "Mihomo HY2 默认带宽: ${CLIENT_UP_MBPS}/${CLIENT_DOWN_MBPS} Mbps"
+echo "Mihomo HY2 带宽: ${CLIENT_UP_MBPS}/${CLIENT_DOWN_MBPS} Mbps"
 echo "Hysteria2 Hop: UDP ${HOP_START}-${HOP_END}, 间隔 ${HOP_INTERVAL} 秒"
 echo "=========================================="
 echo "注意: 服务端就绪不代表客户端连接已经验证."
@@ -1594,10 +1556,8 @@ echo "========== 9. 客户端节点配置 =========="
 
 if [[ "${HAS_IPV6}" == "true" ]]; then
     EXPECT_NODES=6
-    EXPECT_URIS=6
 else
     EXPECT_NODES=3
-    EXPECT_URIS=3
 fi
 
 if [[ -f "${CLIENT_FILE}" ]]; then
@@ -1646,45 +1606,6 @@ else
     fail "Mihomo 节点文件不存在: ${CLIENT_FILE}"
 fi
 
-if [[ -f "${SHADOWROCKET_FILE}" ]]; then
-    ok "Shadowrocket 节点文件存在: ${SHADOWROCKET_FILE}"
-
-    SR_PERM=$(stat -c '%a' "${SHADOWROCKET_FILE}")
-    [[ "${SR_PERM}" == "600" ]] \
-        && ok "Shadowrocket 节点文件权限为 600" \
-        || warn "Shadowrocket 节点文件权限为 ${SR_PERM}, 建议 chmod 600 ${SHADOWROCKET_FILE}"
-
-    URI_LINES="$(grep -cE '^(vless|hysteria2)://' "${SHADOWROCKET_FILE}" || true)"
-    [[ "${URI_LINES}" == "${EXPECT_URIS}" ]] \
-        && ok "Shadowrocket 节点链接数量 ${URI_LINES} (预期 ${EXPECT_URIS})" \
-        || fail "Shadowrocket 节点链接数量 ${URI_LINES}, 预期 ${EXPECT_URIS}"
-
-    grep -qF "@${PUBLIC_IP}:${VLESS_PORT}?" "${SHADOWROCKET_FILE}" \
-        && ok "Shadowrocket 含 IPv4 VLESS 入口" \
-        || fail "Shadowrocket 缺少 IPv4 VLESS 入口"
-
-    grep -qF "@${PUBLIC_IP}:${HY2_PORT}?" "${SHADOWROCKET_FILE}" \
-        && ok "Shadowrocket 含 IPv4 Hysteria2 入口" \
-        || fail "Shadowrocket 缺少 IPv4 Hysteria2 入口"
-
-    if [[ "${HAS_IPV6}" == "true" ]]; then
-        grep -qF "@[${PUBLIC_IPV6}]:${VLESS_PORT}?" "${SHADOWROCKET_FILE}" \
-            && ok "Shadowrocket 含 IPv6 VLESS 入口 (方括号写法)" \
-            || fail "Shadowrocket 缺少 IPv6 VLESS 入口"
-
-        grep -qF "@[${PUBLIC_IPV6}]:${HY2_PORT}?" "${SHADOWROCKET_FILE}" \
-            && ok "Shadowrocket 含 IPv6 Hysteria2 入口 (方括号写法)" \
-            || fail "Shadowrocket 缺少 IPv6 Hysteria2 入口"
-
-        if grep -qF "@${PUBLIC_IPV6}:" "${SHADOWROCKET_FILE}"; then
-            fail "Shadowrocket 中 IPv6 地址存在未加方括号的写法"
-        else
-            ok "Shadowrocket 中 IPv6 地址均为方括号写法"
-        fi
-    fi
-else
-    fail "Shadowrocket 节点文件不存在: ${SHADOWROCKET_FILE}"
-fi
 echo
 
 # 10. 开机启动与最近启动时间
