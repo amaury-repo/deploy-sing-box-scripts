@@ -67,7 +67,7 @@ validate_ssh_port() {
     return 0
 }
 
-# 探测 sshd 当前端口: 依次看实际监听 (ss)、生效配置 (sshd -T)、配置文件 (Port 行)
+# 探测 sshd 当前端口: 依次看实际监听 (ss), 生效配置 (sshd -T), 配置文件 (Port 行)
 # 结果写入 SSHD_DETECT_PORTS (空格分隔, 升序); 探测不到时为空
 detect_sshd_ports() {
     local ports=""
@@ -191,7 +191,7 @@ prompt_ssh_port() {
     echo "SSH 端口: ${SSHD_PORT}"
 }
 
-# 探测主机防火墙: 同时识别 nft inet filter、脚本管理的 inet singbox_fw、ufw 与 firewalld, 避免误报"默认放行"
+# 探测主机防火墙: 同时识别 nft inet filter, 脚本管理的 inet singbox_fw, ufw 与 firewalld, 避免误报"默认放行"
 # 结果写入 FW_STATE 与 FW_MSG
 #   FW_STATE=drop   有默认拒绝策略, 或有 ufw / firewalld 在管 (需人工确认放行)
 #   FW_STATE=accept 有 nft inet filter 但 input 不是 drop
@@ -261,6 +261,58 @@ detect_firewall() {
     else
         FW_STATE="none"
     fi
+}
+
+# 从 base64url (无填充) 解码为 32 字节十六进制, 长度不符返回失败
+b64url_to_hex() {
+    local s="${1}" h
+    [[ "${s}" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    s="${s//-/+}"
+    s="${s//_//}"
+    case $(( ${#s} % 4 )) in
+        0) ;;
+        2) s="${s}==" ;;
+        3) s="${s}=" ;;
+        *) return 1 ;;
+    esac
+    h="$(printf '%s' "${s}" | base64 -d 2>/dev/null | od -An -tx1 | tr -d ' \n')" || return 1
+    [[ ${#h} -eq 64 ]] || return 1
+    printf '%s' "${h}"
+}
+
+# 由 Reality 私钥 (base64url, 32 字节) 推导公钥, 用于重复执行时复用私钥
+reality_public_key() {
+    local priv="${1}" rawhex derhex tmp pub
+    [[ "${priv}" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    rawhex="$(b64url_to_hex "${priv}")" || return 1
+    derhex="302e020100300506032b656e04220420${rawhex}"
+    tmp="$(mktemp)"
+    if ! printf '%b' "$(printf '%s' "${derhex}" | sed 's/../\\x&/g')" > "${tmp}.der"; then
+        rm -f "${tmp}.der" "${tmp}.pub"
+        return 1
+    fi
+    if ! openssl pkey -inform DER -in "${tmp}.der" -pubout -outform DER -out "${tmp}.pub" 2>/dev/null; then
+        rm -f "${tmp}.der" "${tmp}.pub"
+        return 1
+    fi
+    pub="$(tail -c 32 "${tmp}.pub" | base64 | tr '+/' '-_' | tr -d '=\n')"
+    rm -f "${tmp}.der" "${tmp}.pub"
+    [[ ${#pub} -eq 43 ]] || return 1
+    printf '%s' "${pub}"
+}
+
+is_valid_uuid() {
+    [[ "${1}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+is_valid_short_id() {
+    local s="${1}"
+    [[ "${s}" =~ ^[0-9a-fA-F]+$ ]] && (( ${#s} % 2 == 0 && ${#s} >= 2 && ${#s} <= 16 ))
+}
+
+is_valid_secret() {
+    local s="${1}"
+    [[ -n "${s}" && "${s}" != *'"'* && "${s}" != *'\'* && "${s}" != *[[:space:]]* ]]
 }
 
 # ============================================================
@@ -506,7 +558,7 @@ esac
 log "检查端口占用"
 
 # 重复执行时先停掉本机已有的 sing-box 与端口跳跃服务，释放 443 与跳跃端口段，
-# 后续按当前脚本重新安装、重新生成节点信息并覆盖配置
+# 后续沿用现有连接凭据 (config.json 有效时), 只重新安装/重启 sing-box 并重写配置
 for svc in sing-box-hop sing-box; do
     if systemctl is-active --quiet "${svc}" 2>/dev/null; then
         echo "停止已运行的 ${svc}"
@@ -874,47 +926,128 @@ systemctl daemon-reload
 # 7. 生成认证信息
 # ============================================================
 
-log "生成随机密钥"
-
-UUID="$(cat /proc/sys/kernel/random/uuid)"
-
-HY2_PASSWORD="$(openssl rand -hex 24)"
-OBFS_PASSWORD="$(openssl rand -hex 24)"
-
-SHORT_ID="$(openssl rand -hex 8)"
-
-REALITY_KEYS="$(sing-box generate reality-keypair)"
-
-PRIVATE_KEY="$(
-    awk '/PrivateKey:/ {print $2}' <<< "${REALITY_KEYS}"
-)"
-
-PUBLIC_KEY="$(
-    awk '/PublicKey:/ {print $2}' <<< "${REALITY_KEYS}"
-)"
-
-[[ -n "${PRIVATE_KEY}" && -n "${PUBLIC_KEY}" ]] ||
-    die "Reality 密钥生成失败"
+log "加载或生成连接凭据"
 
 install -d -m 0700 "${CONFIG_DIR}" "${CERT_DIR}"
+
+# 重复执行时沿用已有 config.json 里的连接凭据, 不重新生成, 客户端无需修改;
+# 只有文件缺失或字段读不出/非法时才重新生成缺少的那一项
+CRED_CHANGED="false"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+
+UUID=""
+PRIVATE_KEY=""
+PUBLIC_KEY=""
+SHORT_ID=""
+HY2_PASSWORD=""
+OBFS_PASSWORD=""
+
+if [[ -r "${CONFIG_FILE}" ]]; then
+    EXISTING_UUID="$(grep -oE '"uuid"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)"
+    EXISTING_PRIVATE_KEY="$(grep -oE '"private_key"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)"
+    EXISTING_SHORT_ID="$(grep -oE '"short_id"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^.*"\([^"]*\)"$/\1/' || true)"
+    EXISTING_PASSWORDS=()
+    mapfile -t EXISTING_PASSWORDS < <(grep -oE '"password"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)
+
+    if is_valid_uuid "${EXISTING_UUID}"; then
+        UUID="${EXISTING_UUID}"
+    fi
+    if [[ "${EXISTING_PRIVATE_KEY}" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+        if DERIVED_PUBLIC_KEY="$(reality_public_key "${EXISTING_PRIVATE_KEY}" 2>/dev/null)"; then
+            PRIVATE_KEY="${EXISTING_PRIVATE_KEY}"
+            PUBLIC_KEY="${DERIVED_PUBLIC_KEY}"
+        fi
+    fi
+    if is_valid_short_id "${EXISTING_SHORT_ID}"; then
+        SHORT_ID="${EXISTING_SHORT_ID}"
+    fi
+    if (( ${#EXISTING_PASSWORDS[@]} == 2 )) &&
+        is_valid_secret "${EXISTING_PASSWORDS[0]}" &&
+        is_valid_secret "${EXISTING_PASSWORDS[1]}"; then
+        HY2_PASSWORD="${EXISTING_PASSWORDS[0]}"
+        OBFS_PASSWORD="${EXISTING_PASSWORDS[1]}"
+    fi
+fi
+
+if [[ -z "${UUID}" ]]; then
+    UUID="$(cat /proc/sys/kernel/random/uuid)"
+    CRED_CHANGED="true"
+    echo "未找到可用的 VLESS UUID, 已重新生成"
+fi
+
+if [[ -z "${PRIVATE_KEY}" ]]; then
+    REALITY_KEYS="$(sing-box generate reality-keypair)"
+    PRIVATE_KEY="$(
+        awk '/PrivateKey:/ {print $2}' <<< "${REALITY_KEYS}"
+    )"
+    PUBLIC_KEY="$(
+        awk '/PublicKey:/ {print $2}' <<< "${REALITY_KEYS}"
+    )"
+    [[ -n "${PRIVATE_KEY}" && -n "${PUBLIC_KEY}" ]] ||
+        die "Reality 密钥生成失败"
+    CRED_CHANGED="true"
+    echo "未找到可用的 Reality 密钥, 已重新生成"
+fi
+
+if [[ -z "${SHORT_ID}" ]]; then
+    SHORT_ID="$(openssl rand -hex 8)"
+    CRED_CHANGED="true"
+    echo "未找到可用的 Reality short-id, 已重新生成"
+fi
+
+if [[ -z "${HY2_PASSWORD}" || -z "${OBFS_PASSWORD}" ]]; then
+    if [[ -z "${HY2_PASSWORD}" ]]; then
+        HY2_PASSWORD="$(openssl rand -hex 24)"
+    fi
+    if [[ -z "${OBFS_PASSWORD}" ]]; then
+        OBFS_PASSWORD="$(openssl rand -hex 24)"
+    fi
+    CRED_CHANGED="true"
+    echo "未找到可用的 Hysteria2 密码 / obfs 密码, 已重新生成"
+fi
+
+if [[ "${CRED_CHANGED}" == "true" ]]; then
+    warn "连接凭据有新增/重新生成, 客户端需要更新配置"
+else
+    echo "沿用现有连接凭据 (UUID / Reality 密钥 / short-id / Hysteria2 密码)"
+fi
 
 # ============================================================
 # 8. 生成 Hysteria2 自签名证书
 # ============================================================
 
-log "生成 Hysteria2 TLS 证书"
+log "检查 Hysteria2 TLS 证书"
 
-openssl req -x509 -newkey ec \
-    -pkeyopt ec_paramgen_curve:P-256 \
-    -nodes \
-    -keyout "${CERT_DIR}/server.key" \
-    -out "${CERT_DIR}/server.crt" \
-    -days 3650 \
-    -subj "/CN=${HY2_SNI}" \
-    -addext "subjectAltName=DNS:${HY2_SNI}"
+CERT_FILE="${CERT_DIR}/server.crt"
+KEY_FILE="${CERT_DIR}/server.key"
 
-chmod 0600 "${CERT_DIR}/server.key"
-chmod 0644 "${CERT_DIR}/server.crt"
+if [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] &&
+    openssl x509 -in "${CERT_FILE}" -noout -checkend 2592000 >/dev/null 2>&1 &&
+    openssl x509 -in "${CERT_FILE}" -noout -checkhost "${HY2_SNI}" 2>/dev/null | grep -q ' does match ' &&
+    diff <(openssl x509 -in "${CERT_FILE}" -pubkey -noout 2>/dev/null) \
+         <(openssl pkey -in "${KEY_FILE}" -pubout 2>/dev/null) >/dev/null 2>&1; then
+    echo "沿用现有 Hysteria2 证书 (至少还有 30 天有效期, 客户端 fingerprint 不变)"
+else
+    echo "未找到可用的 Hysteria2 证书 (缺失/临期/与私钥不匹配), 重新生成"
+    openssl req -x509 -newkey ec \
+        -pkeyopt ec_paramgen_curve:P-256 \
+        -nodes \
+        -keyout "${KEY_FILE}" \
+        -out "${CERT_FILE}" \
+        -days 3650 \
+        -subj "/CN=${HY2_SNI}" \
+        -addext "subjectAltName=DNS:${HY2_SNI}"
+    CRED_CHANGED="true"
+fi
+
+chmod 0600 "${KEY_FILE}"
+chmod 0644 "${CERT_FILE}"
+
+if [[ "${CRED_CHANGED}" == "true" ]]; then
+    warn "连接参数有变化 (凭据或证书重新生成过), 客户端需要更新配置: ${CLIENT_FILE}"
+else
+    echo "连接参数未变, 客户端无需修改"
+fi
 
 # ============================================================
 # 9. 生成 sing-box 配置
@@ -1148,9 +1281,10 @@ CERT_FP="$(
 )"
 
 # 节点名保留 🇸🇬 前缀: v4 用原名, v6 加 -v6 后缀; mihomo 里 IPv6 server 必须加引号
-install -m 0600 /dev/null "${CLIENT_FILE}"
+CLIENT_TMP="${CLIENT_FILE}.tmp"
+install -m 0600 /dev/null "${CLIENT_TMP}"
 
-cat > "${CLIENT_FILE}" <<EOF
+cat > "${CLIENT_TMP}" <<EOF
 proxies:
   - {name: '🇸🇬 vless', type: vless, server: ${PUBLIC_IP}, port: ${VLESS_PORT}, uuid: ${UUID}, network: tcp, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${VLESS_SNI}, client-fingerprint: chrome, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}}
   - {name: '🇸🇬 hysteria2', type: hysteria2, server: ${PUBLIC_IP}, port: ${HY2_PORT}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
@@ -1158,14 +1292,23 @@ proxies:
 EOF
 
 if [[ "${HAS_IPV6}" == "true" ]]; then
-    cat >> "${CLIENT_FILE}" <<EOF
+    cat >> "${CLIENT_TMP}" <<EOF
   - {name: '🇸🇬 vless-v6', type: vless, server: "${PUBLIC_IPV6}", port: ${VLESS_PORT}, uuid: ${UUID}, network: tcp, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${VLESS_SNI}, client-fingerprint: chrome, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}}
   - {name: '🇸🇬 hysteria2-v6', type: hysteria2, server: "${PUBLIC_IPV6}", port: ${HY2_PORT}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
   - {name: '🇸🇬 hysteria2-hop-v6', type: hysteria2, server: "${PUBLIC_IPV6}", port: ${HY2_PORT}, ports: ${HOP_START}-${HOP_END}, hop-interval: ${HOP_INTERVAL}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
 EOF
 fi
 
-chmod 0600 "${CLIENT_FILE}"
+# 内容完全一致时不重写, 避免无谓改动客户端文件
+CLIENT_UPDATED="false"
+if [[ -f "${CLIENT_FILE}" ]] && cmp -s "${CLIENT_FILE}" "${CLIENT_TMP}"; then
+    rm -f "${CLIENT_TMP}"
+    echo "客户端配置内容未变化: ${CLIENT_FILE}"
+else
+    mv -f "${CLIENT_TMP}" "${CLIENT_FILE}"
+    chmod 0600 "${CLIENT_FILE}"
+    CLIENT_UPDATED="true"
+fi
 
 # ============================================================
 # 13. 启动前校验
@@ -1420,6 +1563,15 @@ echo "Hysteria2 Hop: UDP ${HOP_START}-${HOP_END}, 间隔 ${HOP_INTERVAL} 秒"
 echo "SSH 端口: ${SSHD_PORT} (重连: ssh -p ${SSHD_PORT} root@${PUBLIC_IP})"
 if [[ "${HAS_IPV6}" == "true" ]]; then
     echo "SSH 连接 (IPv6): ssh -p ${SSHD_PORT} root@${PUBLIC_IPV6}"
+fi
+if [[ "${CLIENT_UPDATED}" == "true" ]]; then
+    if [[ "${CRED_CHANGED}" == "true" ]]; then
+        echo "连接参数有变化: 客户端需要更新配置 (cat ${CLIENT_FILE})"
+    else
+        echo "客户端配置已更新 (如入口 IP 变化), 请检查并与现有客户端配置对比: ${CLIENT_FILE}"
+    fi
+else
+    echo "连接参数未变, 客户端无需修改"
 fi
 echo "=========================================="
 echo "注意: 服务端就绪不代表客户端连接已经验证."
@@ -1717,7 +1869,7 @@ echo
 # 7. 防火墙
 echo "========== 7. 防火墙 =========="
 
-# 同时识别 nft inet filter、ufw 与 firewalld, 任一在管都不报"默认放行"
+# 同时识别 nft inet filter, ufw 与 firewalld, 任一在管都不报"默认放行"
 detect_firewall
 
 if ! command -v nft >/dev/null 2>&1; then

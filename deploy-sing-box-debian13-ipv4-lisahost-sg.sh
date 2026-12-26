@@ -6,6 +6,7 @@ set -Eeuo pipefail
 # ============================================================
 # sing-box: VLESS Reality + Hysteria2 Port Hopping
 # 部署 + 部署后巡检（一次运行完成），Debian 13 (trixie) / IPv4 only
+# 主机层防火墙: nftables 入站默认拒绝, 仅放行 SSH 端口 + 443 + 端口跳跃段
 # ============================================================
 
 # ---------- 固定参数 ----------
@@ -27,6 +28,10 @@ HOP_START=50000
 HOP_END=51000
 HOP_INTERVAL=30
 
+# SSH 端口: 部署开始时自动探测 sshd 当前端口作为默认值, 可直接回车沿用;
+# 也可通过环境变量 SSHD_PORT 显式指定 (非交互环境未指定时用探测结果)
+SSHD_PORT="${SSHD_PORT:-}"
+
 CONFIG_DIR="/etc/sing-box"
 CERT_DIR="${CONFIG_DIR}/cert"
 CLIENT_FILE="/root/mihomo-proxies.yaml"
@@ -45,6 +50,266 @@ die() {
 }
 
 trap 'rc=$?; echo "部署中断, 退出码: ${rc}" >&2' ERR
+
+# 校验 SSH 端口: 1-65535, 且不能与 443 (VLESS/Hysteria2) 或端口跳跃段冲突
+validate_ssh_port() {
+    local p="${1}"
+
+    [[ "${p}" =~ ^[0-9]{1,5}$ ]] || return 1
+    p="$((10#${p}))"
+    (( p >= 1 && p <= 65535 )) || return 1
+    (( p != VLESS_PORT && p != HY2_PORT )) || return 1
+    (( p < HOP_START || p > HOP_END )) || return 1
+    return 0
+}
+
+# 探测 sshd 当前端口: 依次看实际监听 (ss), 生效配置 (sshd -T), 配置文件 (Port 行)
+# 结果写入 SSHD_DETECT_PORTS (空格分隔, 升序); 探测不到时为空
+detect_sshd_ports() {
+    local ports=""
+    local cfg_files=()
+    local cfg
+
+    SSHD_DETECT_PORTS=""
+    SSHD_DETECT_SOURCE=""
+
+    if command -v ss >/dev/null 2>&1; then
+        ports="$(
+            ss -lntp 2>/dev/null |
+                awk '/"sshd"/ {print $4}' |
+                sed 's/.*://' |
+                grep -E '^[0-9]+$' |
+                sort -nu |
+                tr '\n' ' ' || true
+        )"
+        ports="${ports% }"
+        if [[ -n "${ports}" ]]; then
+            SSHD_DETECT_SOURCE="ss 实际监听"
+        fi
+    fi
+
+    if [[ -z "${ports}" ]] && command -v sshd >/dev/null 2>&1; then
+        ports="$(
+            sshd -T 2>/dev/null |
+                awk '$1 == "port" {print $2}' |
+                grep -E '^[0-9]+$' |
+                sort -nu |
+                tr '\n' ' ' || true
+        )"
+        ports="${ports% }"
+        if [[ -n "${ports}" ]]; then
+            SSHD_DETECT_SOURCE="sshd -T 生效配置"
+        fi
+    fi
+
+    if [[ -z "${ports}" ]]; then
+        [[ -f /etc/ssh/sshd_config ]] && cfg_files+=(/etc/ssh/sshd_config)
+        for cfg in /etc/ssh/sshd_config.d/*.conf; do
+            [[ -f "${cfg}" ]] && cfg_files+=("${cfg}")
+        done
+        if (( ${#cfg_files[@]} > 0 )); then
+            ports="$(
+                grep -hiE '^[[:space:]]*Port[[:space:]]+[0-9]+' "${cfg_files[@]}" 2>/dev/null |
+                    awk '{print $2}' |
+                    sort -nu |
+                    tr '\n' ' ' || true
+            )"
+            ports="${ports% }"
+            if [[ -n "${ports}" ]]; then
+                SSHD_DETECT_SOURCE="sshd 配置文件"
+            fi
+        fi
+    fi
+
+    SSHD_DETECT_PORTS="${ports}"
+}
+
+# 部署开始时确认 SSH 端口: 先自动探测 sshd 当前端口作默认值, 交互时回车沿用, 也可输入其它端口;
+# 探测不到时无默认值, 必须手动输入; 非交互环境优先用 SSHD_PORT, 其次用探测结果, 都没有则报错退出
+prompt_ssh_port() {
+    local input=""
+    local hint=""
+
+    detect_sshd_ports
+
+    if [[ -n "${SSHD_DETECT_PORTS}" ]]; then
+        hint="${SSHD_DETECT_PORTS%% *}"
+        if ! validate_ssh_port "${hint}"; then
+            warn "探测到 sshd 端口 ${hint} (来源: ${SSHD_DETECT_SOURCE}), 但不可用 (与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突或超范围), 忽略"
+            hint=""
+        elif [[ "${SSHD_DETECT_PORTS}" == *" "* ]]; then
+            echo "检测到 sshd 当前监听端口: ${SSHD_DETECT_PORTS} (来源: ${SSHD_DETECT_SOURCE}; 有多个, 默认沿用第一个 ${hint})"
+        else
+            echo "检测到 sshd 当前监听端口: ${hint} (来源: ${SSHD_DETECT_SOURCE})"
+        fi
+    else
+        echo "未探测到 sshd 端口 (ss / sshd -T / sshd 配置文件均无结果)"
+    fi
+
+    if [[ ! -t 0 ]]; then
+        if [[ -n "${SSHD_PORT}" ]]; then
+            validate_ssh_port "${SSHD_PORT}" ||
+                die "SSHD_PORT=${SSHD_PORT} 非法或与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 端口冲突 (有效范围 1-65535)"
+            SSHD_PORT="$((10#${SSHD_PORT}))"
+            echo "非交互环境: 使用环境变量 SSHD_PORT=${SSHD_PORT}"
+            return 0
+        fi
+        if [[ -n "${hint}" ]]; then
+            SSHD_PORT="$((10#${hint}))"
+            echo "非交互环境: 未设置 SSHD_PORT, 使用自动探测到的 sshd 端口 ${SSHD_PORT}"
+            return 0
+        fi
+        die "非交互环境未设置 SSHD_PORT 且未探测到 sshd 端口: 请先 export SSHD_PORT=<1-65535 且不与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 冲突> 后重跑"
+    fi
+
+    while true; do
+        if [[ -n "${hint}" ]]; then
+            if ! read -r -p "请输入 SSH 端口 (1-65535, 直接回车沿用 ${hint}, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input; then
+                die "未读取到 SSH 端口输入"
+            fi
+            [[ -z "${input}" ]] && input="${hint}"
+        else
+            if ! read -r -p "请输入 SSH 端口 (1-65535, 必填, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input; then
+                die "未读取到 SSH 端口输入"
+            fi
+            if [[ -z "${input}" ]]; then
+                echo "未探测到 sshd 端口, SSH 端口不能为空, 请手动输入"
+                continue
+            fi
+        fi
+        if validate_ssh_port "${input}"; then
+            SSHD_PORT="$((10#${input}))"
+            break
+        fi
+        echo "无效端口: ${input} (需为 1-65535 的整数, 且不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突)"
+    done
+
+    echo "SSH 端口: ${SSHD_PORT}"
+}
+
+# 探测主机防火墙: 同时识别 nft inet filter, 脚本管理的 inet singbox_fw, ufw 与 firewalld, 避免误报"默认放行"
+# 结果写入 FW_STATE 与 FW_MSG
+#   FW_STATE=drop   有默认拒绝策略, 或有 ufw / firewalld 在管 (需人工确认放行)
+#   FW_STATE=accept 有 nft inet filter 但 input 不是 drop
+#   FW_STATE=none   三类都没检测到
+detect_firewall() {
+    local ufw_active="false"
+    local firewalld_active="false"
+    local nft_policy=""
+    local managed_policy=""
+    local parts=""
+
+    FW_STATE="none"
+    FW_MSG=""
+    FW_MANAGED="false"
+
+    if command -v ufw >/dev/null 2>&1 &&
+        ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        ufw_active="true"
+    fi
+
+    if command -v firewall-cmd >/dev/null 2>&1 &&
+        firewall-cmd --state 2>/dev/null | grep -qx 'running'; then
+        firewalld_active="true"
+    fi
+
+    if command -v nft >/dev/null 2>&1 &&
+        nft list table inet filter >/dev/null 2>&1; then
+        nft_policy="$(
+            nft list chain inet filter input 2>/dev/null |
+                sed -n 's/.*policy \([a-z]*\).*/\1/p' |
+                head -n 1 || true
+        )"
+    fi
+
+    if command -v nft >/dev/null 2>&1 &&
+        nft list table inet singbox_fw >/dev/null 2>&1; then
+        FW_MANAGED="true"
+        managed_policy="$(
+            nft list chain inet singbox_fw input 2>/dev/null |
+                sed -n 's/.*policy \([a-z]*\).*/\1/p' |
+                head -n 1 || true
+        )"
+    fi
+
+    if [[ "${ufw_active}" == "true" ]]; then
+        parts="${parts}ufw 已启用; "
+    fi
+
+    if [[ "${firewalld_active}" == "true" ]]; then
+        parts="${parts}firewalld 运行中; "
+    fi
+
+    if [[ -n "${nft_policy}" ]]; then
+        parts="${parts}nft inet filter input policy=${nft_policy}; "
+    fi
+
+    if [[ -n "${managed_policy}" ]]; then
+        parts="${parts}nft inet singbox_fw input policy=${managed_policy}; "
+    fi
+
+    FW_MSG="${parts%; }"
+
+    if [[ "${ufw_active}" == "true" || "${firewalld_active}" == "true" || "${nft_policy}" == "drop" || "${managed_policy}" == "drop" ]]; then
+        FW_STATE="drop"
+    elif [[ -n "${nft_policy}" ]]; then
+        FW_STATE="accept"
+    else
+        FW_STATE="none"
+    fi
+}
+
+# 从 base64url (无填充) 解码为 32 字节十六进制, 长度不符返回失败
+b64url_to_hex() {
+    local s="${1}" h
+    [[ "${s}" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    s="${s//-/+}"
+    s="${s//_//}"
+    case $(( ${#s} % 4 )) in
+        0) ;;
+        2) s="${s}==" ;;
+        3) s="${s}=" ;;
+        *) return 1 ;;
+    esac
+    h="$(printf '%s' "${s}" | base64 -d 2>/dev/null | od -An -tx1 | tr -d ' \n')" || return 1
+    [[ ${#h} -eq 64 ]] || return 1
+    printf '%s' "${h}"
+}
+
+# 由 Reality 私钥 (base64url, 32 字节) 推导公钥, 用于重复执行时复用私钥
+reality_public_key() {
+    local priv="${1}" rawhex derhex tmp pub
+    [[ "${priv}" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    rawhex="$(b64url_to_hex "${priv}")" || return 1
+    derhex="302e020100300506032b656e04220420${rawhex}"
+    tmp="$(mktemp)"
+    if ! printf '%b' "$(printf '%s' "${derhex}" | sed 's/../\\x&/g')" > "${tmp}.der"; then
+        rm -f "${tmp}.der" "${tmp}.pub"
+        return 1
+    fi
+    if ! openssl pkey -inform DER -in "${tmp}.der" -pubout -outform DER -out "${tmp}.pub" 2>/dev/null; then
+        rm -f "${tmp}.der" "${tmp}.pub"
+        return 1
+    fi
+    pub="$(tail -c 32 "${tmp}.pub" | base64 | tr '+/' '-_' | tr -d '=\n')"
+    rm -f "${tmp}.der" "${tmp}.pub"
+    [[ ${#pub} -eq 43 ]] || return 1
+    printf '%s' "${pub}"
+}
+
+is_valid_uuid() {
+    [[ "${1}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+is_valid_short_id() {
+    local s="${1}"
+    [[ "${s}" =~ ^[0-9a-fA-F]+$ ]] && (( ${#s} % 2 == 0 && ${#s} >= 2 && ${#s} <= 16 ))
+}
+
+is_valid_secret() {
+    local s="${1}"
+    [[ -n "${s}" && "${s}" != *'"'* && "${s}" != *'\'* && "${s}" != *[[:space:]]* ]]
+}
 
 # ============================================================
 # 1. 基础检查
@@ -83,6 +348,10 @@ DISK_FREE_MB="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')"
 
 echo "系统: ${PRETTY_NAME:-Debian 13}  架构: ${ARCH}"
 echo "内存: ${MEM_MB}MB  根分区可用: ${DISK_FREE_MB}MB"
+
+# 部署开始时先确认 SSH 端口, 后面写入防火墙放行规则和结尾连接提示
+log "确认 SSH 端口"
+prompt_ssh_port
 
 # apt 源必须是 Debian 13 (trixie)，且不能混入 Ubuntu 条目；脚本不改写软件源
 SOURCES_FILES=()
@@ -142,21 +411,140 @@ for cmd in curl nft ip tc ss sysctl openssl; do
         die "依赖安装后仍缺少命令: ${cmd}"
 done
 
-# 安装 nftables 时会启动 nftables.service，可能加载 /etc/nftables.conf；
-# 脚本仍然不改动任何防火墙规则，只在此提示
+# 安装 nftables 时可能启动 nftables.service 并加载 /etc/nftables.conf;
+# 下一节会按本次 SSH 端口重写 /etc/nftables.conf 并启用 nftables.service
 if systemctl is-active --quiet nftables 2>/dev/null; then
-    warn "nftables.service 已随安装启动 (可能加载了 /etc/nftables.conf); 脚本不会修改现有防火墙规则"
+    echo "nftables.service 已随安装启动, 下一节将重写 /etc/nftables.conf"
 fi
 
 
 # ============================================================
-# 3. 端口检查
+# 3. 主机防火墙 (nftables, 入站默认拒绝)
+# ============================================================
+
+log "配置主机防火墙 (入站默认拒绝)"
+
+# 检查当前 sshd 实际监听端口: 若与交互输入不一致, 额外把现有端口一并放行, 避免改 sshd 前失联
+SSHD_LISTEN_PORTS="$(
+    ss -lntp 2>/dev/null |
+        awk '/"sshd"/ {print $4}' |
+        sed 's/.*://' |
+        grep -E '^[0-9]+$' |
+        sort -nu |
+        tr '\n' ' ' || true
+)"
+SSHD_OTHER_PORTS=""
+SSH_EXTRA_RULES=""
+
+for p in ${SSHD_LISTEN_PORTS}; do
+    [[ "${p}" == "${SSHD_PORT}" ]] && continue
+    SSHD_OTHER_PORTS="${SSHD_OTHER_PORTS} ${p}"
+    SSH_EXTRA_RULES="${SSH_EXTRA_RULES}        tcp dport ${p} accept"$'\n'
+done
+
+if [[ -n "${SSHD_OTHER_PORTS}" ]]; then
+    warn "sshd 当前还监听 ${SSHD_OTHER_PORTS# }, 与填写的 SSH 端口 ${SSHD_PORT} 不一致; 防火墙会一并放行以免断连, 请尽快把 sshd 改到 ${SSHD_PORT} 后重跑脚本收紧"
+elif [[ -z "${SSHD_LISTEN_PORTS// /}" ]]; then
+    warn "未检测到 sshd 监听端口, 防火墙只放行填写的 SSH 端口 ${SSHD_PORT}; 请确认 sshd 确实使用该端口"
+else
+    echo "sshd 当前监听端口: ${SSHD_LISTEN_PORTS% } (与填写一致)"
+fi
+
+# 若已有 ufw / firewalld 在管, 沿用它们追加放行规则; 否则由脚本管理 /etc/nftables.conf
+FIREWALL_MODE="nftables"
+if command -v ufw >/dev/null 2>&1 &&
+    ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    FIREWALL_MODE="ufw"
+elif command -v firewall-cmd >/dev/null 2>&1 &&
+    firewall-cmd --state 2>/dev/null | grep -qx 'running'; then
+    FIREWALL_MODE="firewalld"
+fi
+
+case "${FIREWALL_MODE}" in
+    ufw)
+        ufw allow "${SSHD_PORT}/tcp" || die "ufw 放行 SSH 端口 ${SSHD_PORT}/tcp 失败"
+        ufw allow "${VLESS_PORT}/tcp" || die "ufw 放行 ${VLESS_PORT}/tcp 失败"
+        ufw allow "${HY2_PORT}/udp" || die "ufw 放行 ${HY2_PORT}/udp 失败"
+        ufw allow "${HOP_START}:${HOP_END}/udp" || die "ufw 放行 ${HOP_START}:${HOP_END}/udp 失败"
+        for p in ${SSHD_LISTEN_PORTS}; do
+            [[ "${p}" == "${SSHD_PORT}" ]] && continue
+            ufw allow "${p}/tcp" || warn "ufw 放行额外 sshd 端口 ${p}/tcp 失败"
+        done
+        echo "已通过 ufw 放行: TCP ${SSHD_PORT}, TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+        ;;
+    firewalld)
+        FIREWALL_PORTS=("${SSHD_PORT}/tcp" "${VLESS_PORT}/tcp" "${HY2_PORT}/udp" "${HOP_START}-${HOP_END}/udp")
+        for p in ${SSHD_LISTEN_PORTS}; do
+            [[ "${p}" == "${SSHD_PORT}" ]] && continue
+            FIREWALL_PORTS+=("${p}/tcp")
+        done
+        for item in "${FIREWALL_PORTS[@]}"; do
+            firewall-cmd --permanent --add-port="${item}" >/dev/null ||
+                die "firewalld 添加端口 ${item} 失败"
+        done
+        firewall-cmd --reload || die "firewalld 重载失败"
+        echo "已通过 firewalld 放行: TCP ${SSHD_PORT}, TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+        ;;
+    *)
+        NFT_TMP="/etc/nftables.conf.tmp"
+        cat > "${NFT_TMP}" <<EOF
+#!/usr/sbin/nft -f
+
+# 由 deploy-sing-box-debian13-ipv4-lisahost-sg.sh 生成
+# 主机层防火墙: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口, 不再依赖云安全组
+# 不写 flush ruleset: nftables.service 启动时只补充本表, 不会清掉端口跳跃表 inet singbox_hy2hop
+table inet singbox_fw
+delete table inet singbox_fw
+
+table inet singbox_fw {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        icmp type { destination-unreachable, time-exceeded, parameter-problem, echo-request } accept
+        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+        # SSH: 交互输入的端口, 以及当前 sshd 仍在监听的额外端口
+        tcp dport ${SSHD_PORT} accept
+${SSH_EXTRA_RULES}
+        # sing-box: VLESS TCP ${VLESS_PORT}, Hysteria2 UDP ${HY2_PORT}, 端口跳跃 UDP ${HOP_START}-${HOP_END}
+        # 跳跃段必须在 filter 表放行, 否则会被主机防火墙挡在 NAT 转发之前
+        tcp dport ${VLESS_PORT} accept
+        udp dport ${HY2_PORT} accept
+        udp dport ${HOP_START}-${HOP_END} accept
+    }
+}
+EOF
+        nft -c -f "${NFT_TMP}" || {
+            rm -f "${NFT_TMP}"
+            die "nftables 防火墙规则语法校验失败, 未替换 /etc/nftables.conf"
+        }
+        mv -f "${NFT_TMP}" /etc/nftables.conf
+        chmod 0644 /etc/nftables.conf
+
+        systemctl enable nftables.service >/dev/null 2>&1 ||
+            die "无法启用 nftables.service"
+        systemctl restart nftables.service ||
+            die "nftables.service 启动失败, 请手工检查 /etc/nftables.conf"
+        nft list table inet singbox_fw >/dev/null 2>&1 ||
+            die "nftables 防火墙表 inet singbox_fw 未生效"
+        echo "已启用 nftables 主机防火墙 inet singbox_fw (默认拒绝入站)"
+        echo "放行: TCP ${SSHD_PORT} (SSH), TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+        ;;
+esac
+
+
+# ============================================================
+# 4. 端口检查
 # ============================================================
 
 log "检查端口占用"
 
 # 重复执行时先停掉本机已有的 sing-box 与端口跳跃服务，释放 443 与跳跃端口段，
-# 后续按当前脚本重新安装、重新生成节点信息并覆盖配置
+# 后续沿用现有连接凭据 (config.json 有效时), 只重新安装/重启 sing-box 并重写配置
 for svc in sing-box-hop sing-box; do
     if systemctl is-active --quiet "${svc}" 2>/dev/null; then
         echo "停止已运行的 ${svc}"
@@ -214,7 +602,7 @@ fi
 printf '%s\n' "${PORT_CHECK_OUT}"
 
 # ============================================================
-# 4. 获取公网 IPv4 并确认出口网卡
+# 5. 获取公网 IPv4 并确认出口网卡
 # ============================================================
 
 log "获取公网 IPv4"
@@ -319,7 +707,7 @@ fi
 
 
 # ============================================================
-# 5. 安装官方 sing-box
+# 6. 安装官方 sing-box
 # ============================================================
 
 log "安装 sing-box 官方稳定版"
@@ -383,53 +771,134 @@ systemctl daemon-reload
 
 
 # ============================================================
-# 6. 生成认证信息
+# 7. 生成认证信息
 # ============================================================
 
-log "生成随机密钥"
-
-UUID="$(cat /proc/sys/kernel/random/uuid)"
-
-HY2_PASSWORD="$(openssl rand -hex 24)"
-OBFS_PASSWORD="$(openssl rand -hex 24)"
-
-SHORT_ID="$(openssl rand -hex 8)"
-
-REALITY_KEYS="$(sing-box generate reality-keypair)"
-
-PRIVATE_KEY="$(
-    awk '/PrivateKey:/ {print $2}' <<< "${REALITY_KEYS}"
-)"
-
-PUBLIC_KEY="$(
-    awk '/PublicKey:/ {print $2}' <<< "${REALITY_KEYS}"
-)"
-
-[[ -n "${PRIVATE_KEY}" && -n "${PUBLIC_KEY}" ]] ||
-    die "Reality 密钥生成失败"
+log "加载或生成连接凭据"
 
 install -d -m 0700 "${CONFIG_DIR}" "${CERT_DIR}"
 
+# 重复执行时沿用已有 config.json 里的连接凭据, 不重新生成, 客户端无需修改;
+# 只有文件缺失或字段读不出/非法时才重新生成缺少的那一项
+CRED_CHANGED="false"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+
+UUID=""
+PRIVATE_KEY=""
+PUBLIC_KEY=""
+SHORT_ID=""
+HY2_PASSWORD=""
+OBFS_PASSWORD=""
+
+if [[ -r "${CONFIG_FILE}" ]]; then
+    EXISTING_UUID="$(grep -oE '"uuid"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)"
+    EXISTING_PRIVATE_KEY="$(grep -oE '"private_key"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)"
+    EXISTING_SHORT_ID="$(grep -oE '"short_id"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | head -n 1 | sed 's/^.*"\([^"]*\)"$/\1/' || true)"
+    EXISTING_PASSWORDS=()
+    mapfile -t EXISTING_PASSWORDS < <(grep -oE '"password"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*"//; s/"$//' || true)
+
+    if is_valid_uuid "${EXISTING_UUID}"; then
+        UUID="${EXISTING_UUID}"
+    fi
+    if [[ "${EXISTING_PRIVATE_KEY}" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+        if DERIVED_PUBLIC_KEY="$(reality_public_key "${EXISTING_PRIVATE_KEY}" 2>/dev/null)"; then
+            PRIVATE_KEY="${EXISTING_PRIVATE_KEY}"
+            PUBLIC_KEY="${DERIVED_PUBLIC_KEY}"
+        fi
+    fi
+    if is_valid_short_id "${EXISTING_SHORT_ID}"; then
+        SHORT_ID="${EXISTING_SHORT_ID}"
+    fi
+    if (( ${#EXISTING_PASSWORDS[@]} == 2 )) &&
+        is_valid_secret "${EXISTING_PASSWORDS[0]}" &&
+        is_valid_secret "${EXISTING_PASSWORDS[1]}"; then
+        HY2_PASSWORD="${EXISTING_PASSWORDS[0]}"
+        OBFS_PASSWORD="${EXISTING_PASSWORDS[1]}"
+    fi
+fi
+
+if [[ -z "${UUID}" ]]; then
+    UUID="$(cat /proc/sys/kernel/random/uuid)"
+    CRED_CHANGED="true"
+    echo "未找到可用的 VLESS UUID, 已重新生成"
+fi
+
+if [[ -z "${PRIVATE_KEY}" ]]; then
+    REALITY_KEYS="$(sing-box generate reality-keypair)"
+    PRIVATE_KEY="$(
+        awk '/PrivateKey:/ {print $2}' <<< "${REALITY_KEYS}"
+    )"
+    PUBLIC_KEY="$(
+        awk '/PublicKey:/ {print $2}' <<< "${REALITY_KEYS}"
+    )"
+    [[ -n "${PRIVATE_KEY}" && -n "${PUBLIC_KEY}" ]] ||
+        die "Reality 密钥生成失败"
+    CRED_CHANGED="true"
+    echo "未找到可用的 Reality 密钥, 已重新生成"
+fi
+
+if [[ -z "${SHORT_ID}" ]]; then
+    SHORT_ID="$(openssl rand -hex 8)"
+    CRED_CHANGED="true"
+    echo "未找到可用的 Reality short-id, 已重新生成"
+fi
+
+if [[ -z "${HY2_PASSWORD}" || -z "${OBFS_PASSWORD}" ]]; then
+    if [[ -z "${HY2_PASSWORD}" ]]; then
+        HY2_PASSWORD="$(openssl rand -hex 24)"
+    fi
+    if [[ -z "${OBFS_PASSWORD}" ]]; then
+        OBFS_PASSWORD="$(openssl rand -hex 24)"
+    fi
+    CRED_CHANGED="true"
+    echo "未找到可用的 Hysteria2 密码 / obfs 密码, 已重新生成"
+fi
+
+if [[ "${CRED_CHANGED}" == "true" ]]; then
+    warn "连接凭据有新增/重新生成, 客户端需要更新配置"
+else
+    echo "沿用现有连接凭据 (UUID / Reality 密钥 / short-id / Hysteria2 密码)"
+fi
+
 # ============================================================
-# 7. 生成 Hysteria2 自签名证书
+# 8. 生成 Hysteria2 自签名证书
 # ============================================================
 
-log "生成 Hysteria2 TLS 证书"
+log "检查 Hysteria2 TLS 证书"
 
-openssl req -x509 -newkey ec \
-    -pkeyopt ec_paramgen_curve:P-256 \
-    -nodes \
-    -keyout "${CERT_DIR}/server.key" \
-    -out "${CERT_DIR}/server.crt" \
-    -days 3650 \
-    -subj "/CN=${HY2_SNI}" \
-    -addext "subjectAltName=DNS:${HY2_SNI}"
+CERT_FILE="${CERT_DIR}/server.crt"
+KEY_FILE="${CERT_DIR}/server.key"
 
-chmod 0600 "${CERT_DIR}/server.key"
-chmod 0644 "${CERT_DIR}/server.crt"
+if [[ -s "${CERT_FILE}" && -s "${KEY_FILE}" ]] &&
+    openssl x509 -in "${CERT_FILE}" -noout -checkend 2592000 >/dev/null 2>&1 &&
+    openssl x509 -in "${CERT_FILE}" -noout -checkhost "${HY2_SNI}" 2>/dev/null | grep -q ' does match ' &&
+    diff <(openssl x509 -in "${CERT_FILE}" -pubkey -noout 2>/dev/null) \
+         <(openssl pkey -in "${KEY_FILE}" -pubout 2>/dev/null) >/dev/null 2>&1; then
+    echo "沿用现有 Hysteria2 证书 (至少还有 30 天有效期, 客户端 fingerprint 不变)"
+else
+    echo "未找到可用的 Hysteria2 证书 (缺失/临期/与私钥不匹配), 重新生成"
+    openssl req -x509 -newkey ec \
+        -pkeyopt ec_paramgen_curve:P-256 \
+        -nodes \
+        -keyout "${KEY_FILE}" \
+        -out "${CERT_FILE}" \
+        -days 3650 \
+        -subj "/CN=${HY2_SNI}" \
+        -addext "subjectAltName=DNS:${HY2_SNI}"
+    CRED_CHANGED="true"
+fi
+
+chmod 0600 "${KEY_FILE}"
+chmod 0644 "${CERT_FILE}"
+
+if [[ "${CRED_CHANGED}" == "true" ]]; then
+    warn "连接参数有变化 (凭据或证书重新生成过), 客户端需要更新配置: ${CLIENT_FILE}"
+else
+    echo "连接参数未变, 客户端无需修改"
+fi
 
 # ============================================================
-# 8. 生成 sing-box 配置
+# 9. 生成 sing-box 配置
 # ============================================================
 
 log "生成 sing-box 服务端配置"
@@ -501,7 +970,7 @@ log "检查 sing-box 配置"
 sing-box check -c "${CONFIG_DIR}/config.json"
 
 # ============================================================
-# 9. BBR + FQ + TCP/UDP 缓冲区优化
+# 10. BBR + FQ + TCP/UDP 缓冲区优化
 # ============================================================
 
 log "配置内核参数"
@@ -565,7 +1034,7 @@ fi
 
 
 # ============================================================
-# 10. Hysteria2 UDP 端口跳跃 NAT
+# 11. Hysteria2 UDP 端口跳跃 NAT
 # ============================================================
 
 log "配置 UDP ${HOP_START}-${HOP_END} NAT 转发"
@@ -635,7 +1104,7 @@ systemctl daemon-reload
 
 
 # ============================================================
-# 11. 生成 Mihomo 单行节点
+# 12. 生成 Mihomo 单行节点
 # ============================================================
 
 log "生成 Mihomo YAML"
@@ -646,19 +1115,29 @@ CERT_FP="$(
     cut -d= -f2
 )"
 
-install -m 0600 /dev/null "${CLIENT_FILE}"
+CLIENT_TMP="${CLIENT_FILE}.tmp"
+install -m 0600 /dev/null "${CLIENT_TMP}"
 
-cat > "${CLIENT_FILE}" <<EOF
+cat > "${CLIENT_TMP}" <<EOF
 proxies:
   - {name: '🇸🇬 vless', type: vless, server: ${PUBLIC_IP}, port: ${VLESS_PORT}, uuid: ${UUID}, network: tcp, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${VLESS_SNI}, client-fingerprint: chrome, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}}
   - {name: '🇸🇬 hysteria2', type: hysteria2, server: ${PUBLIC_IP}, port: ${HY2_PORT}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
   - {name: '🇸🇬 hysteria2-hop', type: hysteria2, server: ${PUBLIC_IP}, port: ${HY2_PORT}, ports: ${HOP_START}-${HOP_END}, hop-interval: ${HOP_INTERVAL}, password: ${HY2_PASSWORD}, up: ${CLIENT_UP_MBPS}, down: ${CLIENT_DOWN_MBPS}, obfs: salamander, obfs-password: ${OBFS_PASSWORD}, sni: ${HY2_SNI}, skip-cert-verify: true, fingerprint: ${CERT_FP}, alpn: [h3]}
 EOF
 
-chmod 0600 "${CLIENT_FILE}"
+# 内容完全一致时不重写, 避免无谓改动客户端文件
+CLIENT_UPDATED="false"
+if [[ -f "${CLIENT_FILE}" ]] && cmp -s "${CLIENT_FILE}" "${CLIENT_TMP}"; then
+    rm -f "${CLIENT_TMP}"
+    echo "客户端配置内容未变化: ${CLIENT_FILE}"
+else
+    mv -f "${CLIENT_TMP}" "${CLIENT_FILE}"
+    chmod 0600 "${CLIENT_FILE}"
+    CLIENT_UPDATED="true"
+fi
 
 # ============================================================
-# 12. 启动前校验
+# 13. 启动前校验
 # ============================================================
 
 log "启动前校验"
@@ -759,7 +1238,7 @@ fi
 
 
 # ============================================================
-# 13. 启动服务
+# 14. 启动服务
 # ============================================================
 
 log "启动 sing-box"
@@ -799,7 +1278,7 @@ nft list table inet singbox_hy2hop >/dev/null 2>&1 ||
     die "端口跳跃 NAT 表未生效"
 
 # ============================================================
-# 14. 最终检查
+# 15. 最终检查
 # ============================================================
 
 log "最终检查"
@@ -832,23 +1311,38 @@ echo "---- 最近日志 ----"
 journalctl -u sing-box -n 20 --no-pager || true
 
 echo
-echo "---- 防火墙放行清单 (脚本不改动任何现有规则) ----"
+echo "---- 防火墙放行清单 ----"
+echo "TCP ${SSHD_PORT} (SSH)"
 echo "TCP ${VLESS_PORT}"
 echo "UDP ${HY2_PORT}"
 echo "UDP ${HOP_START}-${HOP_END}"
 
-if nft list table inet filter >/dev/null 2>&1; then
-    INPUT_POLICY="$(
-        nft list chain inet filter input 2>/dev/null |
-            sed -n 's/.*policy \([a-z]*\).*/\1/p' |
-            head -n 1 || true
-    )"
+detect_firewall
 
-    if [[ "${INPUT_POLICY}" == "drop" ]]; then
-        warn "检测到 inet filter input 默认 drop, 请手工放行 TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+if [[ "${FW_MANAGED}" == "true" ]]; then
+    echo "主机防火墙: nftables inet singbox_fw 已启用, 入站默认拒绝"
+    echo "已放行: TCP ${SSHD_PORT} (SSH), TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+    if [[ -n "${SSHD_OTHER_PORTS:-}" ]]; then
+        echo "提示: 另放行了 sshd 当前仍监听的${SSHD_OTHER_PORTS}, 把 sshd 改到 ${SSHD_PORT} 后重跑脚本即可收紧"
     fi
 else
-    echo "未启用 nft inet filter 防火墙, 端口默认放行"
+    case "${FW_STATE}" in
+        drop)
+            warn "检测到主机防火墙: ${FW_MSG}; 请手工确认已放行 TCP ${SSHD_PORT} (SSH), TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END}"
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+                echo "  ufw 参考: ufw allow ${SSHD_PORT}/tcp; ufw allow ${VLESS_PORT}/tcp; ufw allow ${HY2_PORT}/udp; ufw allow ${HOP_START}:${HOP_END}/udp"
+            fi
+            if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state 2>/dev/null | grep -qx 'running'; then
+                echo "  firewalld 参考: firewall-cmd --permanent --add-port=${SSHD_PORT}/tcp --add-port=${VLESS_PORT}/tcp --add-port=${HY2_PORT}/udp --add-port=${HOP_START}-${HOP_END}/udp && firewall-cmd --reload"
+            fi
+            ;;
+        accept)
+            echo "检测到 ${FW_MSG}; 未发现默认拒绝策略"
+            ;;
+        *)
+            echo "未检测到 nft inet filter / inet singbox_fw / ufw / firewalld 防火墙, 端口默认放行"
+            ;;
+    esac
 fi
 
 echo
@@ -862,11 +1356,21 @@ echo "客户端配置: cat ${CLIENT_FILE}"
 echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps"
 echo "Mihomo HY2 默认带宽: ${CLIENT_UP_MBPS}/${CLIENT_DOWN_MBPS} Mbps"
 echo "Hysteria2 Hop: UDP ${HOP_START}-${HOP_END}, 间隔 ${HOP_INTERVAL} 秒"
+echo "SSH 端口: ${SSHD_PORT} (重连: ssh -p ${SSHD_PORT} root@${PUBLIC_IP})"
+if [[ "${CLIENT_UPDATED}" == "true" ]]; then
+    if [[ "${CRED_CHANGED}" == "true" ]]; then
+        echo "连接参数有变化: 客户端需要更新配置 (cat ${CLIENT_FILE})"
+    else
+        echo "客户端配置已更新 (如入口 IP 变化), 请检查并与现有客户端配置对比: ${CLIENT_FILE}"
+    fi
+else
+    echo "连接参数未变, 客户端无需修改"
+fi
 echo "=========================================="
 echo "注意: 服务端就绪不代表客户端连接已经验证."
 
 # ============================================================
-# 15. 部署后巡检
+# 16. 部署后巡检
 # ============================================================
 
 # 巡检阶段不因单项失败而中断，逐项统计后统一给出结论与退出码
@@ -1116,23 +1620,43 @@ echo
 # 7. 防火墙
 echo "========== 7. 防火墙 =========="
 
-# Debian 默认不装 ufw，改查 nftables
+# 同时识别 nft inet filter, ufw 与 firewalld, 任一在管都不报"默认放行"
+detect_firewall
+
 if ! command -v nft >/dev/null 2>&1; then
     fail "未安装 nftables"
-elif nft list table inet filter >/dev/null 2>&1; then
-    INPUT_POLICY="$(
-        nft list chain inet filter input 2>/dev/null |
-            sed -n 's/.*policy \([a-z]*\).*/\1/p' |
-            head -n 1
-    )"
+elif [[ "${FW_MANAGED}" == "true" ]]; then
+    ok "脚本管理的 nftables 防火墙已启用 (inet singbox_fw, 入站默认拒绝)"
 
-    if [[ "${INPUT_POLICY}" == "drop" ]]; then
-        warn "nftables inet filter input 策略为 drop, 请确认 UDP ${HY2_PORT} 与 UDP ${HOP_START}-${HOP_END} 已放行"
-    else
-        ok "nftables 未启用默认拒绝策略 (input policy: ${INPUT_POLICY:-未知})"
+    FW_RULES="$(nft list table inet singbox_fw 2>/dev/null || true)"
+    for rule in \
+        "tcp dport ${SSHD_PORT} accept" \
+        "tcp dport ${VLESS_PORT} accept" \
+        "udp dport ${HY2_PORT} accept" \
+        "udp dport ${HOP_START}-${HOP_END} accept"; do
+        if grep -qF "${rule}" <<< "${FW_RULES}"; then
+            ok "防火墙已放行: ${rule}"
+        else
+            fail "防火墙缺少放行规则: ${rule}"
+        fi
+    done
+    if [[ -n "${SSHD_OTHER_PORTS:-}" ]]; then
+        warn "sshd 仍监听${SSHD_OTHER_PORTS}, 防火墙已临时一并放行; 请把 sshd 改到 ${SSHD_PORT} 后重跑脚本收紧"
     fi
+elif [[ "${FW_STATE}" == "drop" ]]; then
+    warn "检测到主机防火墙: ${FW_MSG}; 请确认 TCP ${SSHD_PORT} (SSH), TCP ${VLESS_PORT}, UDP ${HY2_PORT}, UDP ${HOP_START}-${HOP_END} 已放行"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        echo "  ufw 参考: ufw allow ${SSHD_PORT}/tcp; ufw allow ${VLESS_PORT}/tcp; ufw allow ${HY2_PORT}/udp; ufw allow ${HOP_START}:${HOP_END}/udp"
+        ufw status verbose 2>/dev/null | head -n 20
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state 2>/dev/null | grep -qx 'running'; then
+        echo "  firewalld 参考: firewall-cmd --permanent --add-port=${SSHD_PORT}/tcp --add-port=${VLESS_PORT}/tcp --add-port=${HY2_PORT}/udp --add-port=${HOP_START}-${HOP_END}/udp && firewall-cmd --reload"
+        firewall-cmd --list-all 2>/dev/null | head -n 20
+    fi
+elif [[ "${FW_STATE}" == "accept" ]]; then
+    ok "检测到 ${FW_MSG}; 未启用默认拒绝策略"
 else
-    ok "未启用 nft inet filter 防火墙 (端口默认放行)"
+    ok "未检测到 nft inet filter / inet singbox_fw / ufw / firewalld 防火墙 (端口默认放行)"
 fi
 
 # nftables.service 未启用时开机不会加载 /etc/nftables.conf，flush ruleset 也不会执行
@@ -1140,6 +1664,8 @@ if systemctl is-enabled --quiet nftables 2>/dev/null; then
     if [[ -f /etc/nftables.conf ]] &&
         grep -qE '^[[:space:]]*flush ruleset' /etc/nftables.conf; then
         warn "nftables.service 已启用且 /etc/nftables.conf 含 flush ruleset: 重启会清掉端口跳跃表, 需把跳跃规则并入 /etc/nftables.conf, 或重启后重载 sing-box-hop"
+    elif [[ "${FW_MANAGED}" == "true" ]]; then
+        ok "nftables.service 已启用且 /etc/nftables.conf 不含 flush ruleset, 重启不会清掉端口跳跃表"
     fi
 else
     ok "nftables 未启用, 开机不加载 /etc/nftables.conf, 端口跳跃表由 sing-box-hop 重建, 重启不会丢失"
@@ -1157,6 +1683,8 @@ echo "========== 巡检汇总 =========="
 echo "通过: ${PASS}"
 echo "警告: ${WARN}"
 echo "失败: ${FAIL}"
+
+echo "SSH 重连命令: ssh -p ${SSHD_PORT} root@${PUBLIC_IP}"
 
 if (( FAIL == 0 && WARN == 0 )); then
     echo -e "\033[32m最终结果: 全部检查通过, 可以断开 SSH.\033[0m"
