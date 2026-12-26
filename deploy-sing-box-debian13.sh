@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # ============================================================
 # sing-box: VLESS Reality + Hysteria2 Port Hopping
 # 部署 + 部署后巡检 (一次运行完成), Debian 13 (trixie)
-# 适配 wap.ac 新加坡 KVM: IPv4 + IPv6 双栈, 客户端可用原生 IPv6 直连
+# 自动分支: 读取默认出口网卡, 有公网 IPv6 就按双栈 (IPv4 + IPv6) 部署, 没有就按纯 IPv4 部署
 # 主机层防火墙: nftables 入站默认拒绝, 仅放行 SSH 端口 + 443 + 端口跳跃段
 # ============================================================
 
@@ -14,16 +14,20 @@ set -Eeuo pipefail
 VLESS_PORT=443
 HY2_PORT=443
 
-# Hysteria2 服务端最大带宽 (Mbps), 按 wap.ac 该套餐 1Gbps 端口的 80% 填写
-HY2_UP_MBPS=800
-HY2_DOWN_MBPS=800
+# Hysteria2 服务端带宽 (Mbps): 无法自动探测, 执行时交互询问服务器实际带宽 (Mbps),
+# 服务端 up/down 自动取其 80% (向下取整); 非交互环境用环境变量 HY2_BANDWIDTH 指定实际带宽
+# (同样取 80%), 例如 HY2_BANDWIDTH=300 时服务端写 240/240; 交互输入非数字或 <=0 时重新询问
+HY2_BANDWIDTH="${HY2_BANDWIDTH:-}"
+HY2_UP_MBPS=""
+HY2_DOWN_MBPS=""
 
 # Mihomo 客户端带宽限制 (Mbps)
 CLIENT_UP_MBPS=40
 CLIENT_DOWN_MBPS=80
 
-# 拉 gpg key 与 apt-get 时强制走 IPv4 (wap.ac 有原生 IPv6, 安装阶段走 v4 更稳)
-APT_FORCE_IPV4=true
+# apt-get 与拉取 gpg key 强制走 IPv4: 双栈主机 apt 源走 IPv6 偶有超时, 强制 IPv4 更稳;
+# 纯 IPv4 主机上无副作用; 需要改回时设置环境变量 APT_FORCE_IPV4=false
+APT_FORCE_IPV4="${APT_FORCE_IPV4:-true}"
 
 VLESS_SNI="www.apple.com"
 HY2_SNI="addons.mozilla.org"
@@ -191,6 +195,99 @@ prompt_ssh_port() {
     echo "SSH 端口: ${SSHD_PORT}"
 }
 
+# 校验服务器实际带宽: 2-125000 的整数 (Mbps); 取 80% 后落在 1-100000 内
+validate_bandwidth() {
+    local v="${1}"
+
+    [[ "${v}" =~ ^[0-9]{1,7}$ ]] || return 1
+    v="$((10#${v}))"
+    (( v >= 2 && v <= 125000 )) || return 1
+}
+
+# 服务端 Hysteria2 带宽 = 服务器实际带宽的 80% (向下取整, 给 Brutal 留余量)
+bandwidth_80_percent() {
+    local v="$((10#${1}))"
+
+    echo "$(( v * 80 / 100 ))"
+}
+
+# 读取已有 config.json 中的 Hysteria2 服务端带宽, 供非交互重跑时沿用
+# 结果写入 DETECT_UP_MBPS / DETECT_DOWN_MBPS; 读不到或非法时为空
+detect_existing_bandwidth() {
+    local cfg="${CONFIG_DIR}/config.json"
+    local up="" down=""
+
+    DETECT_UP_MBPS=""
+    DETECT_DOWN_MBPS=""
+
+    [[ -r "${cfg}" ]] || return 0
+
+    up="$(
+        grep -oE '"up_mbps"[[:space:]]*:[[:space:]]*[0-9]+' "${cfg}" 2>/dev/null |
+        head -n 1 |
+        grep -oE '[0-9]+$' || true
+    )"
+    down="$(
+        grep -oE '"down_mbps"[[:space:]]*:[[:space:]]*[0-9]+' "${cfg}" 2>/dev/null |
+        head -n 1 |
+        grep -oE '[0-9]+$' || true
+    )"
+
+    if [[ "${up}" =~ ^[0-9]{1,6}$ && "${down}" =~ ^[0-9]{1,6}$ ]] &&
+        (( 10#${up} >= 1 && 10#${up} <= 100000 && 10#${down} >= 1 && 10#${down} <= 100000 )); then
+        DETECT_UP_MBPS="$((10#${up}))"
+        DETECT_DOWN_MBPS="$((10#${down}))"
+    fi
+}
+
+# 确认 Hysteria2 服务端带宽: 环境变量 HY2_BANDWIDTH (服务器实际带宽) 优先, 同样取 80%;
+# 否则交互时询问服务器实际带宽, 输入非数字或 <=0 时重新询问;
+# 非交互环境未设环境变量时沿用已有 config.json 中的服务端带宽, 都没有则退出
+prompt_bandwidth() {
+    local env_bw="${HY2_BANDWIDTH}"
+    local input="" bw=""
+
+    if [[ -n "${env_bw}" ]]; then
+        if ! validate_bandwidth "${env_bw}"; then
+            die "HY2_BANDWIDTH=${env_bw} 非法 (需为服务器实际带宽, 2-125000 的整数, 单位 Mbps)"
+        fi
+        bw="$((10#${env_bw}))"
+        HY2_BANDWIDTH="${bw}"
+        HY2_UP_MBPS="$(bandwidth_80_percent "${bw}")"
+        HY2_DOWN_MBPS="${HY2_UP_MBPS}"
+        echo "环境变量 HY2_BANDWIDTH=${bw}: 服务端 Hysteria2 带宽 ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (实际带宽的 80%)"
+        return 0
+    fi
+
+    if [[ ! -t 0 ]]; then
+        detect_existing_bandwidth
+        if [[ -n "${DETECT_UP_MBPS}" ]]; then
+            HY2_UP_MBPS="${DETECT_UP_MBPS}"
+            HY2_DOWN_MBPS="${DETECT_DOWN_MBPS}"
+            echo "非交互环境且未设置 HY2_BANDWIDTH: 沿用已有配置中的服务端带宽 ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps"
+            return 0
+        fi
+        die "非交互环境需设置环境变量 HY2_BANDWIDTH=<服务器实际带宽 Mbps> (服务端自动取其 80%)"
+    fi
+
+    while true; do
+        if ! read -r -p "请输入服务器实际带宽 (Mbps): " input; then
+            die "未读取到带宽输入"
+        fi
+        input="${input//[[:space:]]/}"
+        if validate_bandwidth "${input}"; then
+            bw="$((10#${input}))"
+            break
+        fi
+        echo "无效带宽输入: ${input:-空} (需为 2-125000 的整数, 单位 Mbps)"
+    done
+
+    HY2_BANDWIDTH="${bw}"
+    HY2_UP_MBPS="$(bandwidth_80_percent "${bw}")"
+    HY2_DOWN_MBPS="${HY2_UP_MBPS}"
+    echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (服务器实际带宽 ${bw} Mbps 的 80%)"
+}
+
 # 探测主机防火墙: 同时识别 nft inet filter, 脚本管理的 inet singbox_fw, ufw 与 firewalld, 避免误报"默认放行"
 # 结果写入 FW_STATE 与 FW_MSG
 #   FW_STATE=drop   有默认拒绝策略, 或有 ufw / firewalld 在管 (需人工确认放行)
@@ -331,14 +428,14 @@ is_valid_secret() {
 [[ "${VERSION_ID}" == "13" || "${VERSION_CODENAME:-}" == "trixie" ]] ||
     die "仅支持 Debian 13 (trixie), 当前为 ${PRETTY_NAME:-${ID} ${VERSION_ID}}"
 
-# 架构：官方源只提供 amd64 / arm64
+# 架构: 官方源只提供 amd64 / arm64
 ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
 case "${ARCH}" in
     amd64 | arm64) ;;
     *) die "仅支持 amd64 / arm64 架构, 当前为 ${ARCH:-未知}" ;;
 esac
 
-# systemd 必须可用；nft / ip / tc 来自软件包，留到第 2 步安装后再校验
+# systemd 必须可用; nft / ip / tc 来自软件包, 留到第 2 步安装后再校验
 [[ -d /run/systemd/system ]] || die "未检测到运行中的 systemd"
 command -v systemctl >/dev/null || die "缺少 systemctl"
 
@@ -357,7 +454,11 @@ echo "内存: ${MEM_MB}MB  根分区可用: ${DISK_FREE_MB}MB"
 log "确认 SSH 端口"
 prompt_ssh_port
 
-# apt 源必须是 Debian 13 (trixie)，且不能混入 Ubuntu 条目；脚本不改写软件源
+# Hysteria2 服务端带宽无法自动探测: 交互询问服务器实际带宽 (取 80%), 非交互用 HY2_BANDWIDTH
+log "确认 Hysteria2 服务端带宽"
+prompt_bandwidth
+
+# apt 源必须是 Debian 13 (trixie), 且不能混入 Ubuntu 条目; 脚本不改写软件源
 SOURCES_FILES=()
 
 if [[ -f /etc/apt/sources.list ]]; then
@@ -383,7 +484,7 @@ if grep -qiE 'bookworm' <<< "${SOURCES_TEXT}"; then
     die "apt 源仍指向 bookworm, 请先改成 Debian 13 (trixie)"
 fi
 
-# wap.ac 的 Debian 13 镜像可能写成 Suites: stable (不带代号), 不能只认 trixie;
+# 部分 Debian 13 镜像的 Suites 写成 stable (不带代号), 不能只认 trixie;
 # Ubuntu 与 bookworm 已在上面拒绝, 这里只要求命中 trixie / debian 13 / stable 之一
 if ! grep -qiE 'trixie|debian[-_/ ]?13|(^|[[:space:]])stable([[:space:]-/]|$)' <<< "${SOURCES_TEXT}"; then
     die "apt 源未指向 Debian 13 (trixie), 请先确认软件源"
@@ -402,7 +503,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 APT_OPTS=()
 if [[ "${APT_FORCE_IPV4}" == "true" ]]; then
-    # wap.ac 有原生 IPv6, 但 apt 源与镜像走 v6 偶有超时, 安装阶段强制 IPv4 更稳
+    # 双栈主机 apt 源与镜像走 IPv6 偶有超时, 安装阶段强制 IPv4 更稳
     APT_OPTS=(-o Acquire::ForceIPv4=true)
 fi
 
@@ -410,7 +511,7 @@ apt_get() {
     apt-get ${APT_OPTS[@]+"${APT_OPTS[@]}"} "$@"
 }
 
-# apt 源已在第 1 步校验指向 trixie，这里不重写源，只更新索引
+# apt 源已在第 1 步校验指向 trixie, 这里不重写源, 只更新索引
 apt_get update
 
 apt_get install -y \
@@ -421,7 +522,7 @@ apt_get install -y \
     iproute2 \
     procps
 
-# Debian 13 最小化镜像默认没有 nftables / iproute2，装完再统一校验
+# Debian 13 最小化镜像默认没有 nftables / iproute2, 装完再统一校验
 for cmd in curl nft ip tc ss sysctl openssl; do
     command -v "${cmd}" >/dev/null ||
         die "依赖安装后仍缺少命令: ${cmd}"
@@ -506,8 +607,9 @@ case "${FIREWALL_MODE}" in
         cat > "${NFT_TMP}" <<EOF
 #!/usr/sbin/nft -f
 
-# 由 deploy-sing-box-debian13-dualstack-wap-sg.sh 生成
+# 由 deploy-sing-box-debian13.sh 生成
 # 主机层防火墙: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口
+# 不写 flush ruleset: nftables.service 启动时只补充本表, 不会清掉端口跳跃表 inet singbox_hy2hop
 table inet singbox_fw
 delete table inet singbox_fw
 
@@ -526,6 +628,7 @@ table inet singbox_fw {
         tcp dport ${SSHD_PORT} accept
 ${SSH_EXTRA_RULES}
         # sing-box: VLESS TCP ${VLESS_PORT}, Hysteria2 UDP ${HY2_PORT}, 端口跳跃 UDP ${HOP_START}-${HOP_END}
+        # 跳跃段必须在 filter 表放行, 否则会被主机防火墙挡在 NAT 转发之前
         tcp dport ${VLESS_PORT} accept
         udp dport ${HY2_PORT} accept
         udp dport ${HOP_START}-${HOP_END} accept
@@ -557,7 +660,7 @@ esac
 
 log "检查端口占用"
 
-# 重复执行时先停掉本机已有的 sing-box 与端口跳跃服务，释放 443 与跳跃端口段，
+# 重复执行时先停掉本机已有的 sing-box 与端口跳跃服务, 释放 443 与跳跃端口段,
 # 后续沿用现有连接凭据 (config.json 有效时), 只重新安装/重启 sing-box 并重写配置
 for svc in sing-box-hop sing-box; do
     if systemctl is-active --quiet "${svc}" 2>/dev/null; then
@@ -677,7 +780,7 @@ fi
 
 echo "公网 IPv4: ${PUBLIC_IP}"
 
-# 出口网卡必须能和公网 IPv4 对上，确认不了就停止，避免写错 NAT 规则
+# 出口网卡必须能和公网 IPv4 对上, 确认不了就停止, 避免写错 NAT 规则
 IFACE="$(
     ip -4 route get 1.1.1.1 2>/dev/null |
     awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true
@@ -719,12 +822,14 @@ else
     fi
 fi
 
-# ---------- 公网 IPv6 探测 (可选: 没有就优雅降级为纯 IPv4) ----------
+# ---------- 读取网卡判断部署分支: 有公网 IPv6 走双栈分支, 没有走纯 IPv4 分支 ----------
+# 判断只依赖网卡上的全局单播 IPv6 地址, 不用外部 curl 探测决定分支;
+# 出口探测 (curl -6) 只用于拿到地址之后补充校验出站, 失败仅告警不改变分支
 
-log "获取公网 IPv6"
+log "检测公网 IPv6 与部署分支"
 
 # 校验公网单播 IPv6: 只接受十六进制写法, 展开成 8 组后要求落在 2000::/3,
-# 并排除 2001:db8::/32 与 3fff::/20 文档段、2002::/16 (6to4)
+# 并排除 2001:db8::/32 与 3fff::/20 文档段, 2002::/16 (6to4)
 is_public_ipv6() {
     local ip="${1}"
     local left right part
@@ -834,12 +939,12 @@ done <<< "${V6_CANDIDATES}"
 
 if [[ -z "${PUBLIC_IPV6}" ]]; then
     if [[ -n "${V6_CANDIDATES}" ]]; then
-        warn "网卡 ${V6_DEV} 上的 IPv6 地址都不是公网单播 ($(tr '\n' ' ' <<< "${V6_CANDIDATES}")), 按纯 IPv4 部署"
+        warn "网卡 ${V6_DEV} 上的 IPv6 地址都不是公网单播 ($(tr '\n' ' ' <<< "${V6_CANDIDATES}")), 走纯 IPv4 分支"
     else
-        echo "未检测到公网 IPv6, 按纯 IPv4 部署 (入站监听 0.0.0.0, 不生成 IPv6 节点)"
+        echo "网卡 ${V6_DEV} 上没有公网 IPv6 地址, 走纯 IPv4 分支 (入站监听 0.0.0.0, 不生成 IPv6 节点)"
     fi
 else
-    echo "公网 IPv6: ${PUBLIC_IPV6} (网卡 ${V6_DEV})"
+    echo "公网 IPv6: ${PUBLIC_IPV6} (网卡 ${V6_DEV}), 走双栈分支 (入站监听 ::, 生成 -v6 节点)"
 
     # curl -6 校验出口: 拿不到只提示, 不阻止 v6 入站
     V6_EGRESS="$(curl -6fsS --connect-timeout 5 --max-time 10 https://api6.ipify.org 2>/dev/null || true)"
@@ -854,6 +959,11 @@ else
 
     HAS_IPV6="true"
     LISTEN_ADDR="::"
+    echo "部署分支: 双栈 (IPv4 + IPv6)"
+fi
+
+if [[ "${HAS_IPV6}" != "true" ]]; then
+    echo "部署分支: 纯 IPv4"
 fi
 
 
@@ -898,8 +1008,8 @@ command -v sing-box >/dev/null ||
 
 sing-box version | head -n 1 || true
 
-# 官方单元自带的安全项（NoNewPrivileges / ProtectSystem / PrivateTmp 等）保持原样，
-# 这里只做两件事：改成官方 sing-box 用户，以及补上 443 绑定所需的能力
+# 官方单元自带的安全项(NoNewPrivileges / ProtectSystem / PrivateTmp 等)保持原样,
+# 这里只做两件事: 改成官方 sing-box 用户, 以及补上 443 绑定所需的能力
 if ! id -u sing-box >/dev/null 2>&1; then
     warn "未找到 sing-box 用户, 按系统用户约定补建 (no-login, 无家目录)"
     useradd --system --no-create-home --shell /usr/sbin/nologin sing-box ||
@@ -913,7 +1023,7 @@ install -d -m 0755 \
 
 cat > /etc/systemd/system/sing-box.service.d/override.conf <<'EOF'
 [Service]
-# 不用 root 运行：改用官方 sing-box 用户，静态用户因此关闭 DynamicUser
+# 不用 root 运行: 改用官方 sing-box 用户, 静态用户因此关闭 DynamicUser
 User=sing-box
 Group=sing-box
 DynamicUser=no
@@ -1138,7 +1248,7 @@ sing-box check -c "${CONFIG_DIR}/config.json"
 
 log "配置内核参数"
 
-# Debian 13 上 BBR / FQ 多为模块，先加载再写 sysctl
+# Debian 13 上 BBR / FQ 多为模块, 先加载再写 sysctl
 modprobe tcp_bbr 2>/dev/null || true
 modprobe sch_fq 2>/dev/null || true
 
@@ -1146,7 +1256,7 @@ cat > /etc/sysctl.d/99-sing-box.conf <<'EOF'
 # BBR + FQ
 net.core.default_qdisc=fq
 
-# TCP / UDP 缓冲区上限（16 MiB）
+# TCP / UDP 缓冲区上限(16 MiB)
 net.core.rmem_max=16777216
 net.core.wmem_max=16777216
 
@@ -1177,7 +1287,7 @@ sysctl -p /etc/sysctl.d/99-sing-box.conf >/dev/null
 CURRENT_CC="$(sysctl -n net.ipv4.tcp_congestion_control)"
 CURRENT_QDISC="$(sysctl -n net.core.default_qdisc)"
 
-# default_qdisc 只是默认值，实际网卡队列才算数
+# default_qdisc 只是默认值, 实际网卡队列才算数
 IFACE_QDISC="$(
     tc qdisc show dev "${IFACE}" 2>/dev/null |
     awk 'NR==1 {print $2}' || true
@@ -1213,7 +1323,7 @@ table inet singbox_hy2hop {
 }
 EOF
 
-# 只做语法检查，不动任何现有规则
+# 只做语法检查, 不动任何现有规则
 nft -c -f "${CONFIG_DIR}/hy2-hop.nft"
 
 if nft list table inet singbox_hy2hop >/dev/null 2>&1; then
@@ -1224,8 +1334,8 @@ cat > /usr/local/sbin/sing-box-hop-up <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# 首次安装、规则更新、异常残留都走同一条路径：
-# 先删旧表再按当前规则文件重建，避免多条 prerouting 规则叠加
+# 首次安装, 规则更新, 异常残留都走同一条路径:
+# 先删旧表再按当前规则文件重建, 避免多条 prerouting 规则叠加
 if nft list table inet singbox_hy2hop >/dev/null 2>&1; then
     nft delete table inet singbox_hy2hop
 fi
@@ -1237,7 +1347,7 @@ cat > /usr/local/sbin/sing-box-hop-down <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# 服务停止时把表删掉，避免旧规则继续劫持 UDP 端口段
+# 服务停止时把表删掉, 避免旧规则继续劫持 UDP 端口段
 nft delete table inet singbox_hy2hop 2>/dev/null || true
 EOF
 
@@ -1245,7 +1355,7 @@ chmod 0755 \
     /usr/local/sbin/sing-box-hop-up \
     /usr/local/sbin/sing-box-hop-down
 
-# 独立 systemd 服务，负责开机恢复与停止清理 NAT 规则
+# 独立 systemd 服务, 负责开机恢复与停止清理 NAT 规则
 cat > /etc/systemd/system/sing-box-hop.service <<'EOF'
 [Unit]
 Description=sing-box Hysteria2 UDP Port Hopping NAT
@@ -1318,7 +1428,7 @@ log "启动前校验"
 
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 
-# 降权运行后，配置与私钥必须归 sing-box 所有，否则服务读不到
+# 降权运行后, 配置与私钥必须归 sing-box 所有, 否则服务读不到
 chown -R sing-box:sing-box "${CONFIG_DIR}"
 chmod 0750 "${CONFIG_DIR}" "${CERT_DIR}"
 chmod 0600 "${CONFIG_FILE}" "${CERT_DIR}/server.key"
@@ -1338,7 +1448,7 @@ if ! diff <(openssl x509 -in "${CERT_DIR}/server.crt" -pubkey -noout 2>/dev/null
     die "Hysteria2 证书与私钥不匹配"
 fi
 
-# Reality 密钥完整性：配置里的私钥、公钥、short_id 必须与生成值一致
+# Reality 密钥完整性: 配置里的私钥, 公钥, short_id 必须与生成值一致
 CFG_PRIV="$(
     sed -n 's/.*"private_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${CONFIG_FILE}" |
     head -1 || true
@@ -1359,7 +1469,7 @@ CFG_SID="$(
 sing-box check -c "${CONFIG_FILE}" ||
     die "sing-box 配置校验失败"
 
-# journald 限总量，保证失败时 journalctl 仍有内容可看
+# journald 限总量, 保证失败时 journalctl 仍有内容可看
 install -d -m 0755 /etc/systemd/journald.conf.d
 
 cat > /etc/systemd/journald.conf.d/99-sing-box.conf <<'EOF'
@@ -1371,7 +1481,7 @@ EOF
 systemctl restart systemd-journald 2>/dev/null ||
     warn "journald 重启失败, 日志容量上限将在下次重启后生效"
 
-# 生效用户与能力校验（drop-in 不再声明能力，生效值来自官方单元默认集）
+# 生效用户与能力校验(drop-in 不再声明能力, 生效值来自官方单元默认集)
 systemctl daemon-reload >/dev/null
 
 EFFECTIVE_USER="$(systemctl show -p User --value sing-box 2>/dev/null || true)"
@@ -1427,7 +1537,7 @@ fi
 
 sleep 2
 
-# 降权后 IPv4/IPv6 的 443 绑定全靠 CAP_NET_BIND_SERVICE，绑不上就明确报出来
+# 降权后 IPv4/IPv6 的 443 绑定全靠 CAP_NET_BIND_SERVICE, 绑不上就明确报出来
 if ! ss -lntH "sport = :${VLESS_PORT}" | grep -q .; then
     journalctl -u sing-box -n 80 --no-pager
     die "sing-box 未监听 TCP ${VLESS_PORT}: 请依次查看 systemctl status sing-box, journalctl -u sing-box, ss -lntup, 确认端口与启动报错"
@@ -1557,7 +1667,11 @@ if [[ "${HAS_IPV6}" == "true" ]]; then
 else
     echo "公网入口: ${PUBLIC_IP} (IPv4, 无 IPv6)"
 fi
-echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps"
+if [[ -n "${HY2_BANDWIDTH}" ]]; then
+    echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (按服务器实际带宽 ${HY2_BANDWIDTH} Mbps 的 80%)"
+else
+    echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (沿用已有配置)"
+fi
 echo "Mihomo HY2 带宽: ${CLIENT_UP_MBPS}/${CLIENT_DOWN_MBPS} Mbps"
 echo "Hysteria2 Hop: UDP ${HOP_START}-${HOP_END}, 间隔 ${HOP_INTERVAL} 秒"
 echo "SSH 端口: ${SSHD_PORT} (重连: ssh -p ${SSHD_PORT} root@${PUBLIC_IP})"
@@ -1580,7 +1694,7 @@ echo "注意: 服务端就绪不代表客户端连接已经验证."
 # 16. 部署后巡检
 # ============================================================
 
-# 巡检阶段不因单项失败而中断，逐项统计后统一给出结论与退出码
+# 巡检阶段不因单项失败而中断, 逐项统计后统一给出结论与退出码
 trap - ERR
 set +e
 set -u
@@ -1598,7 +1712,7 @@ echo "========== sing-box 部署后巡检 =========="
 echo "时间: $(date '+%F %T %Z')"
 echo
 
-# 依赖命令先行检查：巡检脚本不安装软件包，缺依赖先提示再退出，避免后续出现 command not found
+# 依赖命令先行检查: 巡检脚本不安装软件包, 缺依赖先提示再退出, 避免后续出现 command not found
 MISSING_CMDS=""
 
 for cmd in ss nft openssl sing-box; do
@@ -1908,7 +2022,7 @@ else
     ok "未检测到 nft inet filter / inet singbox_fw / ufw / firewalld 防火墙 (端口默认放行)"
 fi
 
-# nftables.service 未启用时开机不会加载 /etc/nftables.conf，flush ruleset 也不会执行
+# nftables.service 未启用时开机不会加载 /etc/nftables.conf, flush ruleset 也不会执行
 if systemctl is-enabled --quiet nftables 2>/dev/null; then
     if [[ -f /etc/nftables.conf ]] &&
         grep -qE '^[[:space:]]*flush ruleset' /etc/nftables.conf; then
