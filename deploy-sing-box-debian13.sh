@@ -1251,6 +1251,56 @@ IFACE_QDISC="$(
     awk 'NR==1 {print $2}' || true
 )"
 
+# default_qdisc=fq 但出口网卡队列尚未跟上时, 立即把网卡队列换成 fq;
+# tc 缺失或执行失败只告警, 不退出部署
+if [[ "${CURRENT_QDISC}" == "fq" && "${IFACE_QDISC}" != "fq" ]]; then
+    log "将网卡 ${IFACE} 队列切换为 fq"
+    if ! command -v tc >/dev/null 2>&1; then
+        warn "未找到 tc 命令, 跳过把网卡 ${IFACE} 队列切换为 fq (当前队列=${IFACE_QDISC:-未知})"
+    elif ! TC_ERR="$(tc qdisc replace dev "${IFACE}" root fq 2>&1)"; then
+        warn "网卡 ${IFACE} 队列切换为 fq 失败: ${TC_ERR:-未知错误} (当前队列=${IFACE_QDISC:-未知})"
+    else
+        IFACE_QDISC="$(
+            tc qdisc show dev "${IFACE}" 2>/dev/null |
+            awk 'NR==1 {print $2}' || true
+        )"
+    fi
+fi
+
+# 重启后网卡队列不会自动跟随 default_qdisc, 用一个小 oneshot unit 在开机后重新套用 fq;
+# unit 里写部署时确认的出口网卡名, 启动时最多重试 15 秒等网卡就绪
+FQ_UNIT=/etc/systemd/system/sing-box-fq.service
+if [[ "${IFACE_QDISC}" == "fq" ]]; then
+    TC_BIN="$(command -v tc || true)"
+    cat > "${FQ_UNIT}" <<EOF
+[Unit]
+Description=Set fq qdisc on ${IFACE} for BBR
+Wants=network-online.target
+After=network-online.target systemd-sysctl.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do ${TC_BIN} qdisc replace dev ${IFACE} root fq && exit 0; sleep 1; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+
+    if systemctl enable sing-box-fq >/dev/null 2>&1; then
+        echo "sing-box-fq.service 已启用, 开机后会对网卡 ${IFACE} 重新套用 fq"
+    else
+        warn "sing-box-fq.service 启用失败, 重启后需手动执行 tc qdisc replace dev ${IFACE} root fq"
+    fi
+
+    if ! systemctl restart sing-box-fq >/dev/null 2>&1; then
+        warn "sing-box-fq.service 启动失败 (不影响本次已切换的网卡队列, 重启后请检查该单元)"
+    fi
+elif [[ -e "${FQ_UNIT}" ]]; then
+    warn "网卡 ${IFACE} 队列不是 fq, 未写入 ${FQ_UNIT}"
+fi
+
 if [[ "${CURRENT_CC}" == "bbr" ]]; then
     log "BBR 已成功启用"
 else
@@ -1884,6 +1934,20 @@ WBUF=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
 [[ "${QDISC}" == "fq" ]] \
     && ok "默认队列算法为 FQ" \
     || fail "默认队列算法异常: ${QDISC}"
+
+IFACE_QDISC_NOW="$(
+    tc qdisc show dev "${IFACE}" 2>/dev/null |
+    awk 'NR==1 {print $2}' || true
+)"
+[[ "${IFACE_QDISC_NOW}" == "fq" ]] \
+    && ok "出口网卡 ${IFACE} 队列为 FQ" \
+    || warn "出口网卡 ${IFACE} 队列为 ${IFACE_QDISC_NOW:-未知} (不是 fq)"
+
+if systemctl is-enabled --quiet sing-box-fq >/dev/null 2>&1; then
+    ok "sing-box-fq 已设置开机启动"
+else
+    warn "sing-box-fq 未设置开机启动, 重启后网卡 ${IFACE} 队列可能回到默认值"
+fi
 
 (( RBUF >= 16777216 )) \
     && ok "接收缓冲区符合预期" \
