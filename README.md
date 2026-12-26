@@ -3,9 +3,17 @@ title: sing-box 部署与巡检脚本（Debian 13）
 summary: 单文件脚本 deploy-sing-box-debian13-ipv4-lisahost-sg.sh 在 Debian 13 (trixie) IPv4 VPS 上一次运行完成 sing-box 部署与部署后巡检；重复执行会先把 sing-box 升到官方源候选版，并重新生成节点凭据覆盖 /etc/sing-box/config.json 与 /root/mihomo-proxies.yaml。巡检存在失败项时以非零状态退出，不做客户端端到端连通性测试。
 ---
 
-# sing-box 部署与巡检脚本（Debian 13）
+## wap.ac 双栈 (IPv4 + IPv6)
 
-本项目提供一个可直接执行的 bash 脚本 [`deploy-sing-box-debian13-ipv4-lisahost-sg.sh`](./deploy-sing-box-debian13-ipv4-lisahost-sg.sh)，用于在 LisaHost 的 Debian 13 云主机上从零搭好一套 sing-box 服务端，并在同一次运行里完成部署后巡检。脚本覆盖环境校验、1G Swap、以非 root 用户运行 sing-box（能力集沿用官方 systemd 单元声明）、VLESS 与 Hysteria2 双协议入站、自签证书、nftables 端口跳跃，以及对配置、服务状态、端口监听、跳跃规则、网络参数、Swap、证书和防火墙的逐项检查。项目只针对 Debian 13（trixie）与 IPv4，不是通用一键安装，也不负责自动回滚。
+如需了解或购买 wap.ac 新加坡 VPS, 可使用此推广链接: <https://wap.ac/aff.php?aff=1126>.
+
+双栈脚本 [`deploy-sing-box-debian13-dualstack-wap-sg.sh`](./deploy-sing-box-debian13-dualstack-wap-sg.sh) 适配 wap.ac 新加坡 KVM, 支持 IPv4 + IPv6 双栈. 在目标 VPS 上以 root 身份一键执行:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13-dualstack-wap-sg.sh)
+```
+
+执行时会自动探测 sshd 当前端口并作为默认值, 直接回车沿用探测到的当前 sshd 端口, 也可输入别的端口 (1-65535, 不能与 443 或 50000-51000 冲突); 探测不到时需手动输入. 非交互环境可用 `export SSHD_PORT=<端口>` 指定, 未指定时使用探测结果. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.
 
 ## LisaHost
 
@@ -85,14 +93,4 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-
 | 出方向 | ALL | 1-65535 | 0.0.0.0/0 | ALLOW ALL OUT |
 | 入方向 | ICMP | 1-65535 | 0.0.0.0/0 | ICMP |
 
-## wap.ac 双栈 (IPv4 + IPv6)
 
-如需了解或购买 wap.ac 新加坡 VPS, 可使用此推广链接: <https://wap.ac/aff.php?aff=1126>.
-
-双栈脚本 [`deploy-sing-box-debian13-dualstack-wap-sg.sh`](./deploy-sing-box-debian13-dualstack-wap-sg.sh) 适配 wap.ac 新加坡 KVM, 支持 IPv4 + IPv6 双栈. 在目标 VPS 上以 root 身份一键执行:
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13-dualstack-wap-sg.sh)
-```
-
-执行时会自动探测 sshd 当前端口并作为默认值, 直接回车沿用探测到的当前 sshd 端口, 也可输入别的端口 (1-65535, 不能与 443 或 50000-51000 冲突); 探测不到时需手动输入. 非交互环境可用 `export SSHD_PORT=<端口>` 指定, 未指定时使用探测结果. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.
