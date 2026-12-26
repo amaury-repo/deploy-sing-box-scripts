@@ -357,6 +357,18 @@ is_valid_secret() {
     [[ -n "${s}" && "${s}" != *'"'* && "${s}" != *'\'* && "${s}" != *[[:space:]]* ]]
 }
 
+# apt 源是否指向 Debian 13: 命中 trixie / debian 13 / stable 之一即通过.
+# 只用固定字符串和 POSIX 字符类 [[:space:]], 不写 [[:space:]-/] 这类字符范围:
+# GNU grep 会把字符类与 / 当成范围, 直接报 grep: Invalid range end (随版本/locale 变化)
+apt_sources_is_trixie() {
+    grep -qiE 'trixie|debian(-|_|/| )?13|(^|[[:space:]])stable($|[[:space:]]|/|-)' <<< "${1}"
+}
+
+# 读取 apt 源文本: 去掉 # 开头的注释行, 避免注释里的示例代号干扰判定
+apt_sources_text() {
+    grep -hvE '^[[:space:]]*#' "$@" 2>/dev/null || true
+}
+
 # ============================================================
 # 1. 基础检查
 # ============================================================
@@ -420,7 +432,7 @@ done < <(
 
 (( ${#SOURCES_FILES[@]} > 0 )) || die "未找到任何 apt 源配置文件"
 
-SOURCES_TEXT="$(cat "${SOURCES_FILES[@]}" 2>/dev/null)"
+SOURCES_TEXT="$(apt_sources_text "${SOURCES_FILES[@]}")"
 
 if grep -qiE 'ubuntu\.com|jammy|noble' <<< "${SOURCES_TEXT}"; then
     die "apt 源混有 Ubuntu 条目, 请先清理后再部署"
@@ -432,7 +444,7 @@ fi
 
 # 部分 Debian 13 镜像的 Suites 写成 stable (不带代号), 不能只认 trixie;
 # Ubuntu 与 bookworm 已在上面拒绝, 这里只要求命中 trixie / debian 13 / stable 之一
-if ! grep -qiE 'trixie|debian[-_/ ]?13|(^|[[:space:]])stable([[:space:]-/]|$)' <<< "${SOURCES_TEXT}"; then
+if ! apt_sources_is_trixie "${SOURCES_TEXT}"; then
     die "apt 源未指向 Debian 13 (trixie), 请先确认软件源"
 fi
 
@@ -1697,13 +1709,13 @@ done < <(
 )
 
 if (( ${#SOURCES_FILES[@]} > 0 )); then
-    SOURCES_TEXT="$(cat "${SOURCES_FILES[@]}" 2>/dev/null)"
+    SOURCES_TEXT="$(apt_sources_text "${SOURCES_FILES[@]}")"
 
     if grep -qiE 'ubuntu\.com|jammy|noble' <<< "${SOURCES_TEXT}"; then
         fail "apt 源混有 Ubuntu 条目"
     elif grep -qiE 'bookworm' <<< "${SOURCES_TEXT}"; then
         fail "apt 源仍指向 bookworm"
-    elif grep -qiE 'trixie|debian[-_/ ]?13|(^|[[:space:]])stable([[:space:]-/]|$)' <<< "${SOURCES_TEXT}"; then
+    elif apt_sources_is_trixie "${SOURCES_TEXT}"; then
         ok "apt 源指向 Debian 13 (trixie / stable, 已检查 ${#SOURCES_FILES[@]} 个文件)"
     else
         fail "apt 源未指向 Debian 13 (trixie)"
