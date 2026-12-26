@@ -32,8 +32,6 @@ HOP_START=50000
 HOP_END=51000
 HOP_INTERVAL=30
 
-SWAP_SIZE="1G"
-
 # SSH 端口: 部署开始时自动探测 sshd 当前端口作为默认值, 可直接回车沿用;
 # 也可通过环境变量 SSHD_PORT 显式指定 (非交互环境未指定时用探测结果)
 SSHD_PORT="${SSHD_PORT:-}"
@@ -1002,62 +1000,7 @@ log "检查 sing-box 配置"
 sing-box check -c "${CONFIG_DIR}/config.json"
 
 # ============================================================
-# 10. 配置 1GB Swap
-# ============================================================
-
-log "检查并配置 ${SWAP_SIZE} Swap"
-
-SWAP_TOTAL_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
-
-if (( SWAP_TOTAL_KB > 0 )); then
-    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
-        echo "/swapfile 已启用, 沿用现有 Swap"
-        grep -Fqx '/swapfile none swap sw 0 0' /etc/fstab ||
-            echo '/swapfile none swap sw 0 0' >> /etc/fstab
-    else
-        warn "已存在其他 Swap (${SWAP_TOTAL_KB} kB), 按约定不擅自新增, 跳过创建"
-    fi
-elif [[ -e /swapfile ]]; then
-    # 重复执行时常见：/swapfile 还在但当前未启用（例如被手工 swapoff，或 fstab 条目缺失）
-    if blkid -p -s TYPE -o value /swapfile 2>/dev/null | grep -qx 'swap' &&
-        swapon /swapfile 2>/dev/null &&
-        swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
-        echo "/swapfile 已存在, 重新启用"
-        grep -Fqx '/swapfile none swap sw 0 0' /etc/fstab ||
-            echo '/swapfile none swap sw 0 0' >> /etc/fstab
-    else
-        die "/swapfile 已存在但不是可用的 swap 文件, 请人工确认后删除或重新启用"
-    fi
-else
-    create_swap() {
-        fallocate -l "${SWAP_SIZE}" /swapfile 2>/dev/null ||
-            dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
-        chmod 0600 /swapfile
-        mkswap /swapfile >/dev/null
-        swapon /swapfile
-    }
-
-    if ! create_swap; then
-        swapoff /swapfile 2>/dev/null || true
-        rm -f /swapfile
-        die "Swap 创建或启用失败, 已清理 /swapfile"
-    fi
-
-    if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
-        swapoff /swapfile 2>/dev/null || true
-        rm -f /swapfile
-        die "Swap 启用后校验失败, 已清理 /swapfile"
-    fi
-
-    grep -Fqx '/swapfile none swap sw 0 0' /etc/fstab ||
-        echo '/swapfile none swap sw 0 0' >> /etc/fstab
-
-    echo "已启用 /swapfile (${SWAP_SIZE})"
-fi
-
-
-# ============================================================
-# 11. BBR + FQ + TCP/UDP 缓冲区优化
+# 10. BBR + FQ + TCP/UDP 缓冲区优化
 # ============================================================
 
 log "配置内核参数"
@@ -1067,9 +1010,6 @@ modprobe tcp_bbr 2>/dev/null || true
 modprobe sch_fq 2>/dev/null || true
 
 cat > /etc/sysctl.d/99-sing-box.conf <<'EOF'
-# 内存管理
-vm.swappiness=10
-
 # BBR + FQ
 net.core.default_qdisc=fq
 
@@ -1124,7 +1064,7 @@ fi
 
 
 # ============================================================
-# 12. Hysteria2 UDP 端口跳跃 NAT
+# 11. Hysteria2 UDP 端口跳跃 NAT
 # ============================================================
 
 log "配置 UDP ${HOP_START}-${HOP_END} NAT 转发"
@@ -1196,7 +1136,7 @@ systemctl daemon-reload
 
 
 # ============================================================
-# 13. 生成 Mihomo 单行节点
+# 12. 生成 Mihomo 单行节点
 # ============================================================
 
 log "生成 Mihomo YAML 节点"
@@ -1228,7 +1168,7 @@ fi
 chmod 0600 "${CLIENT_FILE}"
 
 # ============================================================
-# 14. 启动前校验
+# 13. 启动前校验
 # ============================================================
 
 log "启动前校验"
@@ -1329,7 +1269,7 @@ fi
 
 
 # ============================================================
-# 15. 启动服务
+# 14. 启动服务
 # ============================================================
 
 log "启动 sing-box"
@@ -1381,7 +1321,7 @@ nft list table inet singbox_hy2hop >/dev/null 2>&1 ||
     die "端口跳跃 NAT 表未生效"
 
 # ============================================================
-# 16. 最终检查
+# 15. 最终检查
 # ============================================================
 
 log "最终检查"
@@ -1403,10 +1343,6 @@ echo
 echo "---- UDP 缓冲区 ----"
 sysctl net.core.rmem_max
 sysctl net.core.wmem_max
-
-echo
-echo "---- Swap ----"
-swapon --show
 
 echo
 echo "---- 服务状态 ----"
@@ -1489,7 +1425,7 @@ echo "=========================================="
 echo "注意: 服务端就绪不代表客户端连接已经验证."
 
 # ============================================================
-# 17. 部署后巡检
+# 16. 部署后巡检
 # ============================================================
 
 # 巡检阶段不因单项失败而中断，逐项统计后统一给出结论与退出码
@@ -1718,7 +1654,6 @@ echo "========== 5. 网络优化 =========="
 
 CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
 QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
-SWAPPINESS=$(sysctl -n vm.swappiness 2>/dev/null || echo unknown)
 RBUF=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
 WBUF=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
 
@@ -1730,10 +1665,6 @@ WBUF=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
     && ok "默认队列算法为 FQ" \
     || fail "默认队列算法异常: ${QDISC}"
 
-[[ "${SWAPPINESS}" == "10" ]] \
-    && ok "swappiness 为 10" \
-    || warn "swappiness 当前为 ${SWAPPINESS}"
-
 (( RBUF >= 16777216 )) \
     && ok "接收缓冲区符合预期" \
     || warn "rmem_max=${RBUF}"
@@ -1744,32 +1675,8 @@ WBUF=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
 
 echo
 
-# 6. Swap
-echo "========== 6. Swap =========="
-
-SWAP_TOTAL=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
-
-if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'; then
-    if (( SWAP_TOTAL >= 900000 )); then
-        ok "Swap 容量约 1GB"
-    else
-        fail "Swap 容量不足 1GB"
-    fi
-    ok "/swapfile 已启用"
-elif (( SWAP_TOTAL > 0 )); then
-    # 机器上已有其他 Swap 时部署按约定不新增 /swapfile，这里记为警告而非失败
-    warn "未使用 /swapfile, 当前由其他 Swap 提供 ${SWAP_TOTAL} kB"
-else
-    fail "Swap 容量不足 1GB"
-    fail "/swapfile 未启用"
-fi
-
-free -h
-swapon --show
-echo
-
-# 7. 证书
-echo "========== 7. Hysteria2 证书 =========="
+# 6. 证书
+echo "========== 6. Hysteria2 证书 =========="
 
 CERT=$(sed -n 's/.*"certificate_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${CONFIG}" | head -1)
 KEY=$(sed -n 's/.*"key_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${CONFIG}" | head -1)
@@ -1807,8 +1714,8 @@ else
 fi
 echo
 
-# 8. 防火墙
-echo "========== 8. 防火墙 =========="
+# 7. 防火墙
+echo "========== 7. 防火墙 =========="
 
 # 同时识别 nft inet filter、ufw 与 firewalld, 任一在管都不报"默认放行"
 detect_firewall
@@ -1862,8 +1769,8 @@ else
 fi
 echo
 
-# 9. 客户端节点配置
-echo "========== 9. 客户端节点配置 =========="
+# 8. 客户端节点配置
+echo "========== 8. 客户端节点配置 =========="
 
 if [[ "${HAS_IPV6}" == "true" ]]; then
     EXPECT_NODES=6
@@ -1919,8 +1826,8 @@ fi
 
 echo
 
-# 10. 开机启动与最近启动时间
-echo "========== 10. 系统启动信息 =========="
+# 9. 开机启动与最近启动时间
+echo "========== 9. 系统启动信息 =========="
 
 echo "本次启动时间: $(uptime -s)"
 echo "运行时间: $(uptime -p)"

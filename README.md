@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-
 - 带宽: Hysteria2 服务端 up/down 800/800 Mbps; mihomo 客户端节点 up/down 40/80 Mbps.
 - 客户端配置: 输出 `/root/mihomo-proxies.yaml` (权限 0600), 含 vless, hysteria2, hysteria2-hop 三个 IPv4 节点, 双栈时另加对应的 vless-v6, hysteria2-v6, hysteria2-hop-v6 节点; 文件含连接凭据, 只应在可信环境中读取和传输.
 - SSH 端口与防火墙: 执行时自动探测 sshd 当前端口并作为默认值, 直接回车沿用探测到的当前 sshd 端口, 也可输入别的端口 (1-65535, 不能与 443 或 50000-51000 冲突); 探测不到时需手动输入. 非交互环境可用 `export SSHD_PORT=<端口>` 指定, 未指定时使用探测结果. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.
-- 系统与巡检: 自动配置 1G Swap 与 BBR/FQ (内核不支持 BBR 时跳过并告警); 部署完成后在同一次运行内自动巡检, 有失败项时非零退出, 不包含客户端端到端连通性测试. 重复执行会重新生成全部凭据并覆盖 `/etc/sing-box/config.json` 与 `/root/mihomo-proxies.yaml`, 旧客户端配置失效.
+- 系统与巡检: 自动配置 BBR/FQ (内核不支持 BBR 时跳过并告警); 部署完成后在同一次运行内自动巡检, 有失败项时非零退出, 不包含客户端端到端连通性测试. 重复执行会重新生成全部凭据并覆盖 `/etc/sing-box/config.json` 与 `/root/mihomo-proxies.yaml`, 旧客户端配置失效.
 
 ## LisaHost (IPv4)
 
@@ -37,7 +37,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-
 - 带宽: Hysteria2 服务端 up/down 240/240 Mbps; mihomo 客户端节点 up/down 40/80 Mbps.
 - 客户端配置: 输出 `/root/mihomo-proxies.yaml` (权限 0600), 含 vless, hysteria2, hysteria2-hop 三个节点; 文件含连接凭据, 只应在可信环境中读取和传输.
 - SSH 端口与防火墙: 脚本不改动 SSH 端口与防火墙规则; 按下方安全组设置放行 TCP 443, UDP 443, UDP 50000-51000 及 SSH 端口.
-- 系统与巡检: 自动配置 1G Swap 与 BBR/FQ (内核不支持 BBR 时跳过并告警); 部署完成后在同一次运行内自动巡检, 有失败项时非零退出, 不包含客户端端到端连通性测试. 重复执行会重新生成全部凭据并覆盖 `/etc/sing-box/config.json` 与 `/root/mihomo-proxies.yaml`, 旧客户端配置失效.
+- 系统与巡检: 自动配置 BBR/FQ (内核不支持 BBR 时跳过并告警); 部署完成后在同一次运行内自动巡检, 有失败项时非零退出, 不包含客户端端到端连通性测试. 重复执行会重新生成全部凭据并覆盖 `/etc/sing-box/config.json` 与 `/root/mihomo-proxies.yaml`, 旧客户端配置失效.
 
 安全组设置: 默认开放所有端口与协议, 建议修改安全组设置并应用到实例, 只开放必要端口.
 
