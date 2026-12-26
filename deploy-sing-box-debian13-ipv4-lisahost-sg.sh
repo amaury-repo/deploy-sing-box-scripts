@@ -491,7 +491,7 @@ case "${FIREWALL_MODE}" in
 #!/usr/sbin/nft -f
 
 # 由 deploy-sing-box-debian13-ipv4-lisahost-sg.sh 生成
-# 主机层防火墙: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口, 不再依赖云安全组
+# 主机层防火墙: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口
 # 不写 flush ruleset: nftables.service 启动时只补充本表, 不会清掉端口跳跃表 inet singbox_hy2hop
 table inet singbox_fw
 delete table inet singbox_fw

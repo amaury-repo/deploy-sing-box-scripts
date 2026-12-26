@@ -507,7 +507,7 @@ case "${FIREWALL_MODE}" in
 #!/usr/sbin/nft -f
 
 # 由 deploy-sing-box-debian13-dualstack-wap-sg.sh 生成
-# wap.ac 没有云安全组, 主机层防火墙是唯一防线: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口
+# 主机层防火墙: 入站默认拒绝, 只放行 SSH 与 sing-box 所需端口
 table inet singbox_fw
 delete table inet singbox_fw
 
