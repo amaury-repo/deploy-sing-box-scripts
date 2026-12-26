@@ -14,9 +14,10 @@ set -Eeuo pipefail
 VLESS_PORT=443
 HY2_PORT=443
 
-# Hysteria2 服务端带宽 (Mbps): 无法自动探测, 执行时交互询问服务器实际带宽 (Mbps),
-# 服务端 up/down 自动取其 80% (向下取整); 非交互环境用环境变量 HY2_BANDWIDTH 指定实际带宽
-# (同样取 80%), 例如 HY2_BANDWIDTH=300 时服务端写 240/240; 交互输入非数字或 <=0 时重新询问
+# Hysteria2 服务端带宽 (Mbps): 无法自动探测, 用环境变量 HY2_BANDWIDTH 在部署命令前指定服务器实际带宽,
+# 服务端 up/down 自动取该值的 80% (向下取整, 给 Brutal 留余量), 例如实际 300 写 240/240, 1Gbps 写 800/800:
+#   HY2_BANDWIDTH=300 bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13.sh)
+# 未设置或取值非法时脚本直接报错退出
 HY2_BANDWIDTH="${HY2_BANDWIDTH:-}"
 HY2_UP_MBPS=""
 HY2_DOWN_MBPS=""
@@ -211,77 +212,21 @@ bandwidth_80_percent() {
     echo "$(( v * 80 / 100 ))"
 }
 
-# 读取已有 config.json 中的 Hysteria2 服务端带宽, 供非交互重跑时沿用
-# 结果写入 DETECT_UP_MBPS / DETECT_DOWN_MBPS; 读不到或非法时为空
-detect_existing_bandwidth() {
-    local cfg="${CONFIG_DIR}/config.json"
-    local up="" down=""
+# Hysteria2 服务端带宽: 只认环境变量 HY2_BANDWIDTH (服务器实际带宽, Mbps),
+# 服务端 up/down 取其 80% (向下取整); 未设置或非法直接报错并给出部署命令示例
+HY2_BW_EXAMPLE="HY2_BANDWIDTH=300 bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13.sh)"
 
-    DETECT_UP_MBPS=""
-    DETECT_DOWN_MBPS=""
+resolve_bandwidth() {
+    local bw="${HY2_BANDWIDTH}"
 
-    [[ -r "${cfg}" ]] || return 0
-
-    up="$(
-        grep -oE '"up_mbps"[[:space:]]*:[[:space:]]*[0-9]+' "${cfg}" 2>/dev/null |
-        head -n 1 |
-        grep -oE '[0-9]+$' || true
-    )"
-    down="$(
-        grep -oE '"down_mbps"[[:space:]]*:[[:space:]]*[0-9]+' "${cfg}" 2>/dev/null |
-        head -n 1 |
-        grep -oE '[0-9]+$' || true
-    )"
-
-    if [[ "${up}" =~ ^[0-9]{1,6}$ && "${down}" =~ ^[0-9]{1,6}$ ]] &&
-        (( 10#${up} >= 1 && 10#${up} <= 100000 && 10#${down} >= 1 && 10#${down} <= 100000 )); then
-        DETECT_UP_MBPS="$((10#${up}))"
-        DETECT_DOWN_MBPS="$((10#${down}))"
+    if [[ -z "${bw}" ]]; then
+        die "未设置 HY2_BANDWIDTH (服务器实际带宽 Mbps), 请这样执行: ${HY2_BW_EXAMPLE}"
     fi
-}
-
-# 确认 Hysteria2 服务端带宽: 环境变量 HY2_BANDWIDTH (服务器实际带宽) 优先, 同样取 80%;
-# 否则交互时询问服务器实际带宽, 输入非数字或 <=0 时重新询问;
-# 非交互环境未设环境变量时沿用已有 config.json 中的服务端带宽, 都没有则退出
-prompt_bandwidth() {
-    local env_bw="${HY2_BANDWIDTH}"
-    local input="" bw=""
-
-    if [[ -n "${env_bw}" ]]; then
-        if ! validate_bandwidth "${env_bw}"; then
-            die "HY2_BANDWIDTH=${env_bw} 非法 (需为服务器实际带宽, 2-125000 的整数, 单位 Mbps)"
-        fi
-        bw="$((10#${env_bw}))"
-        HY2_BANDWIDTH="${bw}"
-        HY2_UP_MBPS="$(bandwidth_80_percent "${bw}")"
-        HY2_DOWN_MBPS="${HY2_UP_MBPS}"
-        echo "环境变量 HY2_BANDWIDTH=${bw}: 服务端 Hysteria2 带宽 ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (实际带宽的 80%)"
-        return 0
+    if ! validate_bandwidth "${bw}"; then
+        die "HY2_BANDWIDTH=\"${bw}\" 非法 (需为服务器实际带宽, 2-125000 的整数, 单位 Mbps), 请这样执行: ${HY2_BW_EXAMPLE}"
     fi
 
-    if [[ ! -t 0 ]]; then
-        detect_existing_bandwidth
-        if [[ -n "${DETECT_UP_MBPS}" ]]; then
-            HY2_UP_MBPS="${DETECT_UP_MBPS}"
-            HY2_DOWN_MBPS="${DETECT_DOWN_MBPS}"
-            echo "非交互环境且未设置 HY2_BANDWIDTH: 沿用已有配置中的服务端带宽 ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps"
-            return 0
-        fi
-        die "非交互环境需设置环境变量 HY2_BANDWIDTH=<服务器实际带宽 Mbps> (服务端自动取其 80%)"
-    fi
-
-    while true; do
-        if ! read -r -p "请输入服务器实际带宽 (Mbps): " input; then
-            die "未读取到带宽输入"
-        fi
-        input="${input//[[:space:]]/}"
-        if validate_bandwidth "${input}"; then
-            bw="$((10#${input}))"
-            break
-        fi
-        echo "无效带宽输入: ${input:-空} (需为 2-125000 的整数, 单位 Mbps)"
-    done
-
+    bw="$((10#${bw}))"
     HY2_BANDWIDTH="${bw}"
     HY2_UP_MBPS="$(bandwidth_80_percent "${bw}")"
     HY2_DOWN_MBPS="${HY2_UP_MBPS}"
@@ -450,13 +395,14 @@ DISK_FREE_MB="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')"
 echo "系统: ${PRETTY_NAME:-Debian 13}  架构: ${ARCH}"
 echo "内存: ${MEM_MB}MB  根分区可用: ${DISK_FREE_MB}MB"
 
+# Hysteria2 服务端带宽无法自动探测: 取环境变量 HY2_BANDWIDTH (服务器实际带宽) 的 80%,
+# 未设置或非法直接退出 (放在最前面, 免得问完 SSH 端口才报错)
+log "确认 Hysteria2 服务端带宽"
+resolve_bandwidth
+
 # 部署开始时先确认 SSH 端口, 后面写入防火墙放行规则和结尾连接提示
 log "确认 SSH 端口"
 prompt_ssh_port
-
-# Hysteria2 服务端带宽无法自动探测: 交互询问服务器实际带宽 (取 80%), 非交互用 HY2_BANDWIDTH
-log "确认 Hysteria2 服务端带宽"
-prompt_bandwidth
 
 # apt 源必须是 Debian 13 (trixie), 且不能混入 Ubuntu 条目; 脚本不改写软件源
 SOURCES_FILES=()
@@ -1667,11 +1613,7 @@ if [[ "${HAS_IPV6}" == "true" ]]; then
 else
     echo "公网入口: ${PUBLIC_IP} (IPv4, 无 IPv6)"
 fi
-if [[ -n "${HY2_BANDWIDTH}" ]]; then
-    echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (按服务器实际带宽 ${HY2_BANDWIDTH} Mbps 的 80%)"
-else
-    echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (沿用已有配置)"
-fi
+echo "Hysteria2 服务端带宽: ${HY2_UP_MBPS}/${HY2_DOWN_MBPS} Mbps (按服务器实际带宽 ${HY2_BANDWIDTH} Mbps 的 80%)"
 echo "Mihomo HY2 带宽: ${CLIENT_UP_MBPS}/${CLIENT_DOWN_MBPS} Mbps"
 echo "Hysteria2 Hop: UDP ${HOP_START}-${HOP_END}, 间隔 ${HOP_INTERVAL} 秒"
 echo "SSH 端口: ${SSHD_PORT} (重连: ssh -p ${SSHD_PORT} root@${PUBLIC_IP})"
