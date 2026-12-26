@@ -95,4 +95,4 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-
 bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13-dualstack-wap-sg.sh)
 ```
 
-执行后会提示输入 SSH 端口 (1-65535, 必填, 不能与 443 或 50000-51000 冲突), 请按 sshd 实际端口填写; 非交互环境需预先设置 `export SSHD_PORT=<端口>`. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.
+执行时会自动探测 sshd 当前端口并作为默认值, 直接回车沿用探测到的当前 sshd 端口, 也可输入别的端口 (1-65535, 不能与 443 或 50000-51000 冲突); 探测不到时需手动输入. 非交互环境可用 `export SSHD_PORT=<端口>` 指定, 未指定时使用探测结果. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.

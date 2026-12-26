@@ -34,7 +34,8 @@ HOP_INTERVAL=30
 
 SWAP_SIZE="1G"
 
-# SSH 端口: 部署开始时必须手动输入, 无默认值; 非交互环境必须预先设置 SSHD_PORT
+# SSH 端口: 部署开始时自动探测 sshd 当前端口作为默认值, 可直接回车沿用;
+# 也可通过环境变量 SSHD_PORT 显式指定 (非交互环境未指定时用探测结果)
 SSHD_PORT="${SSHD_PORT:-}"
 
 CONFIG_DIR="/etc/sing-box"
@@ -68,27 +69,119 @@ validate_ssh_port() {
     return 0
 }
 
-# 部署开始时确认 SSH 端口: 交互模式必须手动输入, 无默认值;
-# 非交互环境不做默认回退, 必须预先通过环境变量 SSHD_PORT 显式指定合法端口
+# 探测 sshd 当前端口: 依次看实际监听 (ss)、生效配置 (sshd -T)、配置文件 (Port 行)
+# 结果写入 SSHD_DETECT_PORTS (空格分隔, 升序); 探测不到时为空
+detect_sshd_ports() {
+    local ports=""
+    local cfg_files=()
+    local cfg
+
+    SSHD_DETECT_PORTS=""
+    SSHD_DETECT_SOURCE=""
+
+    if command -v ss >/dev/null 2>&1; then
+        ports="$(
+            ss -lntp 2>/dev/null |
+                awk '/"sshd"/ {print $4}' |
+                sed 's/.*://' |
+                grep -E '^[0-9]+$' |
+                sort -nu |
+                tr '\n' ' ' || true
+        )"
+        ports="${ports% }"
+        if [[ -n "${ports}" ]]; then
+            SSHD_DETECT_SOURCE="ss 实际监听"
+        fi
+    fi
+
+    if [[ -z "${ports}" ]] && command -v sshd >/dev/null 2>&1; then
+        ports="$(
+            sshd -T 2>/dev/null |
+                awk '$1 == "port" {print $2}' |
+                grep -E '^[0-9]+$' |
+                sort -nu |
+                tr '\n' ' ' || true
+        )"
+        ports="${ports% }"
+        if [[ -n "${ports}" ]]; then
+            SSHD_DETECT_SOURCE="sshd -T 生效配置"
+        fi
+    fi
+
+    if [[ -z "${ports}" ]]; then
+        [[ -f /etc/ssh/sshd_config ]] && cfg_files+=(/etc/ssh/sshd_config)
+        for cfg in /etc/ssh/sshd_config.d/*.conf; do
+            [[ -f "${cfg}" ]] && cfg_files+=("${cfg}")
+        done
+        if (( ${#cfg_files[@]} > 0 )); then
+            ports="$(
+                grep -hiE '^[[:space:]]*Port[[:space:]]+[0-9]+' "${cfg_files[@]}" 2>/dev/null |
+                    awk '{print $2}' |
+                    sort -nu |
+                    tr '\n' ' ' || true
+            )"
+            ports="${ports% }"
+            if [[ -n "${ports}" ]]; then
+                SSHD_DETECT_SOURCE="sshd 配置文件"
+            fi
+        fi
+    fi
+
+    SSHD_DETECT_PORTS="${ports}"
+}
+
+# 部署开始时确认 SSH 端口: 先自动探测 sshd 当前端口作默认值, 交互时回车沿用, 也可输入其它端口;
+# 探测不到时无默认值, 必须手动输入; 非交互环境优先用 SSHD_PORT, 其次用探测结果, 都没有则报错退出
 prompt_ssh_port() {
     local input=""
+    local hint=""
+
+    detect_sshd_ports
+
+    if [[ -n "${SSHD_DETECT_PORTS}" ]]; then
+        hint="${SSHD_DETECT_PORTS%% *}"
+        if ! validate_ssh_port "${hint}"; then
+            warn "探测到 sshd 端口 ${hint} (来源: ${SSHD_DETECT_SOURCE}), 但不可用 (与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突或超范围), 忽略"
+            hint=""
+        elif [[ "${SSHD_DETECT_PORTS}" == *" "* ]]; then
+            echo "检测到 sshd 当前监听端口: ${SSHD_DETECT_PORTS} (来源: ${SSHD_DETECT_SOURCE}; 有多个, 默认沿用第一个 ${hint})"
+        else
+            echo "检测到 sshd 当前监听端口: ${hint} (来源: ${SSHD_DETECT_SOURCE})"
+        fi
+    else
+        echo "未探测到 sshd 端口 (ss / sshd -T / sshd 配置文件均无结果)"
+    fi
 
     if [[ ! -t 0 ]]; then
-        if [[ -z "${SSHD_PORT}" ]]; then
-            die "非交互环境必须设置 SSH 端口: 请先 export SSHD_PORT=<1-65535 且不与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 冲突> 后重跑"
+        if [[ -n "${SSHD_PORT}" ]]; then
+            validate_ssh_port "${SSHD_PORT}" ||
+                die "SSHD_PORT=${SSHD_PORT} 非法或与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 端口冲突 (有效范围 1-65535)"
+            SSHD_PORT="$((10#${SSHD_PORT}))"
+            echo "非交互环境: 使用环境变量 SSHD_PORT=${SSHD_PORT}"
+            return 0
         fi
-        validate_ssh_port "${SSHD_PORT}" ||
-            die "SSHD_PORT=${SSHD_PORT} 非法或与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 端口冲突 (有效范围 1-65535)"
-        SSHD_PORT="$((10#${SSHD_PORT}))"
-        echo "非交互环境: 使用环境变量 SSHD_PORT=${SSHD_PORT}"
-        return 0
+        if [[ -n "${hint}" ]]; then
+            SSHD_PORT="$((10#${hint}))"
+            echo "非交互环境: 未设置 SSHD_PORT, 使用自动探测到的 sshd 端口 ${SSHD_PORT}"
+            return 0
+        fi
+        die "非交互环境未设置 SSHD_PORT 且未探测到 sshd 端口: 请先 export SSHD_PORT=<1-65535 且不与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 冲突> 后重跑"
     fi
 
     while true; do
-        read -r -p "请输入 SSH 端口 (1-65535, 必填, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input || input=""
-        if [[ -z "${input}" ]]; then
-            echo "SSH 端口不能为空, 请手动输入"
-            continue
+        if [[ -n "${hint}" ]]; then
+            if ! read -r -p "请输入 SSH 端口 (1-65535, 直接回车沿用 ${hint}, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input; then
+                die "未读取到 SSH 端口输入"
+            fi
+            [[ -z "${input}" ]] && input="${hint}"
+        else
+            if ! read -r -p "请输入 SSH 端口 (1-65535, 必填, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input; then
+                die "未读取到 SSH 端口输入"
+            fi
+            if [[ -z "${input}" ]]; then
+                echo "未探测到 sshd 端口, SSH 端口不能为空, 请手动输入"
+                continue
+            fi
         fi
         if validate_ssh_port "${input}"; then
             SSHD_PORT="$((10#${input}))"
