@@ -34,8 +34,7 @@ HOP_INTERVAL=30
 
 SWAP_SIZE="1G"
 
-# SSH 端口: 部署开始时交互提示; 非交互环境可用环境变量 SSHD_PORT 覆盖, 否则用默认值
-SSHD_PORT_DEFAULT=17954
+# SSH 端口: 部署开始时必须手动输入, 无默认值; 非交互环境必须预先设置 SSHD_PORT
 SSHD_PORT="${SSHD_PORT:-}"
 
 CONFIG_DIR="/etc/sing-box"
@@ -69,27 +68,28 @@ validate_ssh_port() {
     return 0
 }
 
-# 部署开始时确认 SSH 端口: 交互提示; stdin 不是 tty 时回退到 SSHD_PORT 或默认值, 不会卡住
+# 部署开始时确认 SSH 端口: 交互模式必须手动输入, 无默认值;
+# 非交互环境不做默认回退, 必须预先通过环境变量 SSHD_PORT 显式指定合法端口
 prompt_ssh_port() {
-    local default_port="${SSHD_PORT_DEFAULT}"
     local input=""
 
-    if [[ -n "${SSHD_PORT}" ]] && validate_ssh_port "${SSHD_PORT}"; then
-        default_port="$((10#${SSHD_PORT}))"
-    fi
-
     if [[ ! -t 0 ]]; then
-        SSHD_PORT="${SSHD_PORT:-${SSHD_PORT_DEFAULT}}"
+        if [[ -z "${SSHD_PORT}" ]]; then
+            die "非交互环境必须设置 SSH 端口: 请先 export SSHD_PORT=<1-65535 且不与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 冲突> 后重跑"
+        fi
         validate_ssh_port "${SSHD_PORT}" ||
             die "SSHD_PORT=${SSHD_PORT} 非法或与 ${VLESS_PORT} / ${HOP_START}-${HOP_END} 端口冲突 (有效范围 1-65535)"
         SSHD_PORT="$((10#${SSHD_PORT}))"
-        echo "非交互环境: SSH 端口使用 ${SSHD_PORT} (可用 SSHD_PORT=端口 覆盖)"
+        echo "非交互环境: 使用环境变量 SSHD_PORT=${SSHD_PORT}"
         return 0
     fi
 
     while true; do
-        read -r -p "请输入 SSH 端口 (1-65535) [默认 ${default_port}]: " input || input=""
-        input="${input:-${default_port}}"
+        read -r -p "请输入 SSH 端口 (1-65535, 必填, 不能与 ${VLESS_PORT} 或 ${HOP_START}-${HOP_END} 冲突): " input || input=""
+        if [[ -z "${input}" ]]; then
+            echo "SSH 端口不能为空, 请手动输入"
+            continue
+        fi
         if validate_ssh_port "${input}"; then
             SSHD_PORT="$((10#${input}))"
             break
