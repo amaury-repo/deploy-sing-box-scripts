@@ -85,3 +85,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-
 | 出方向 | ALL | 1-65535 | 0.0.0.0/0 | ALLOW ALL OUT |
 | 入方向 | ICMP | 1-65535 | 0.0.0.0/0 | ICMP |
 
+## wap.ac 双栈 (IPv4 + IPv6)
+
+如需了解或购买 wap.ac 新加坡 VPS, 可使用此推广链接: <https://wap.ac/aff.php?aff=1126>.
+
+双栈脚本 [`deploy-sing-box-debian13-dualstack-wap-sg.sh`](./deploy-sing-box-debian13-dualstack-wap-sg.sh) 适配 wap.ac 新加坡 KVM, 支持 IPv4 + IPv6 双栈. 在目标 VPS 上以 root 身份一键执行:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/amaury-repo/deploy-sing-box-scripts/main/deploy-sing-box-debian13-dualstack-wap-sg.sh)
+```
+
+执行后会提示输入 SSH 端口 (1-65535, 必填, 不能与 443 或 50000-51000 冲突), 请按 sshd 实际端口填写; 非交互环境需预先设置 `export SSHD_PORT=<端口>`. 脚本会按该端口写入 nftables 主机防火墙放行规则, 并在结尾打印 SSH 连接命令.
